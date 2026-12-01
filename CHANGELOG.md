@@ -9,6 +9,7 @@
 - The menu bar app tells "installed but not running" apart from "waiting for
   the adapter", and offers **Start Driver…** then. An install error is no longer
   hidden once the driver files are in place.
+- No more blank space under the list of networks in the menu bar panel.
 
 If 0.1.0 left the driver installed but not running: update MT76, then choose
 **Update Driver…** in its menu.

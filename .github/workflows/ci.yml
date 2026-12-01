@@ -89,3 +89,10 @@ jobs:
         run: |
           tail -80 build/wpa-build.log 2>/dev/null || true
           ls build/sim/*.log 2>/dev/null && tail -60 build/sim/*.log || true
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: simtest-logs
+          path: build/sim/run/
+          retention-days: 7

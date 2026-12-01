@@ -168,8 +168,8 @@ struct Panel: View {
             }
         }
         // Room for the rows and an open password field, then scroll.
-        .frame(height: min(280, CGFloat(max(1, snapshot.networks.count)) * 28
-                           + (selected == nil ? 4 : 36)))
+        .frame(height: min(280, CGFloat(max(1, snapshot.networks.count)) * 24
+                           + (selected == nil ? 6 : 38)))
     }
 
     private func row(_ network: Network, current: Bool) -> some View {

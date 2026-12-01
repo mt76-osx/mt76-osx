@@ -282,7 +282,9 @@ int mt_dev_parse_rx(mt_dev *d, uint8_t *buf, size_t len, struct mt_rx_info *out)
 	idx = buf[hdrlen + 3] >> 6;
 	k = (buf[4] & 1) ? &d->group[idx] : &d->pair;
 	if (!k->set || k->cipher != MT_CIPHER_CCMP) {
-		fprintf(stderr, "sim: protected frame, no key %d\n", idx);
+		fprintf(stderr, "sim: protected frame, no key %d (%s, seq %u)\n", idx,
+			(buf[4] & 1) ? "group" : "pairwise",
+			(unsigned)((buf[22] | buf[23] << 8) >> 4));
 		return 0;
 	}
 	n = ccmp_unprotect(k->key, buf, len, hdrlen, &pn);
