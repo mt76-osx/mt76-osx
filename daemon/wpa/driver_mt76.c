@@ -58,6 +58,7 @@ struct mt76_drv {
 	bool netif_paused;
 	bool link_up;
 	bool stopping;
+	bool survey_sweeping;
 };
 
 static struct mt76_drv *global_drv;
@@ -290,6 +291,10 @@ static void cb_scan_done(void *ctx, bool aborted)
 {
 	struct mt76_drv *drv = ctx;
 
+	if (drv->survey_sweeping) {
+		drv->survey_sweeping = false;
+		return;
+	}
 	/*
 	 * A scan can be aborted from inside authenticate(), so the event must
 	 * not be delivered on this stack.
@@ -672,6 +677,9 @@ static int drv_scan2(void *priv, struct wpa_driver_scan_params *params)
 	req.extra_ies = params->extra_ies;
 	req.extra_ies_len = params->extra_ies_len;
 
+	/* Normal station work always has priority over a survey dwell. */
+	if (drv->survey_sweeping)
+		wlan_scan_abort(drv->wl);
 	ret = wlan_scan(drv->wl, &req);
 	if (ret == 0)
 		drv_kick(drv);
@@ -929,6 +937,66 @@ static int drv_signal_poll(void *priv, struct wpa_signal_info *si)
 		st.width == MT_WIDTH_40 ? CHAN_WIDTH_40 : CHAN_WIDTH_20;
 	si->center_frq1 = st.center_freq;
 	return 0;
+}
+
+/* A sweep is finite even if the viewer quits. Reading a page never tunes the radio. */
+int mt76_survey(void *priv, const char *request, char *reply, size_t size,
+		int station_idle)
+{
+	struct mt76_drv *drv = priv;
+	size_t used = 0, index, end, count;
+	u64 now = drv_now_ms(drv);
+
+	if (!os_strcmp(request, "SWEEP")) {
+		struct wlan_scan_request passive = { 0 };
+		const char *status = "STATION";
+		if (drv->survey_sweeping) {
+			status = "SWEEPING";
+		} else if (station_idle && wlan_get_state(drv->wl) == WLAN_IDLE) {
+			int ret = wlan_scan(drv->wl, &passive);
+			if (ret == 0) {
+				drv->survey_sweeping = true;
+				drv_kick(drv);
+				status = "SWEEPING";
+			} else if (ret == -EBUSY) {
+				status = "BUSY";
+			} else {
+				return -1;
+			}
+		}
+		return os_snprintf(reply, size, "%s\n", status);
+	}
+	if (os_strncmp(request, "PAGE ", 5) || !request[5] ||
+	    strspn(request + 5, "0123456789") != strlen(request + 5))
+		return -1;
+	index = strtoul(request + 5, NULL, 10);
+	if (index > BSS_MAX)
+		return -1;
+	count = wlan_bss_count(drv->wl);
+	end = index + 16 < count ? index + 16 : count;
+	used = os_snprintf(reply, size, "NEXT %zu\n", end < count ? end : 0);
+	for (; index < end; index++) {
+		const struct wlan_bss *b = wlan_bss_get(drv->wl, index);
+		const u8 *ssid;
+		u8 len;
+		char hex[WLAN_MAX_SSID * 2 + 1] = "";
+		int n;
+
+		if (!b || !b->beacon_ies)
+			continue;
+		ssid = ie_find(b->beacon_ies, b->beacon_ies_len, EID_SSID, &len);
+		if (ssid && len <= WLAN_MAX_SSID)
+			wpa_snprintf_hex(hex, sizeof(hex), ssid, len);
+		n = os_snprintf(reply + used, size - used,
+				MACSTR "\t%s\t%u\t%d\t%u\t%llu\n",
+				MAC2STR(b->bssid), hex, b->beacon_channel,
+				b->beacon_signal, b->beacon_rx_freq,
+				(unsigned long long)(now - b->beacon_seen_ms));
+		if (os_snprintf_error(size - used, n))
+			return -1;
+		used += n;
+	}
+	return used;
 }
 
 /* Reported by "wpa_cli status-driver"; the menu bar app reads it. */

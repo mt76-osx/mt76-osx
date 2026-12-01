@@ -146,7 +146,15 @@ struct wlan_bss *bss_update(struct bss_table *t, const uint8_t *frame,
 		if (set_ies(&b->ies, &b->ies_len, ies, ies_len))
 			b->have_probe_resp = true;
 	} else {
-		set_ies(&b->beacon_ies, &b->beacon_ies_len, ies, ies_len);
+		if (set_ies(&b->beacon_ies, &b->beacon_ies_len, ies, ies_len)) {
+			b->beacon_seen_ms = now_ms;
+			b->beacon_rx_freq = rx_freq;
+			b->beacon_signal = signal;
+			e = ie_find(ies, ies_len, EID_DS_PARAMS, &elen);
+			if (!e || elen != 1)
+				e = ie_find(ies, ies_len, EID_HT_OPERATION, &elen);
+			b->beacon_channel = e && elen ? e[0] : 0;
+		}
 		if (!b->have_probe_resp)
 			set_ies(&b->ies, &b->ies_len, ies, ies_len);
 	}

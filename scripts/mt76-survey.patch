@@ -1,0 +1,26 @@
+--- a/wpa_supplicant/ctrl_iface.c
++++ b/wpa_supplicant/ctrl_iface.c
+@@ -39,6 +39,9 @@
+ #include "fst/fst_ctrl_iface.h"
+ #include "config.h"
+ #include "wpa_supplicant_i.h"
++#ifdef CONFIG_DRIVER_MT76
++#include "drivers/mt76_daemon.h"
++#endif
+ #include "driver_i.h"
+ #include "wps_supplicant.h"
+ #include "ibss_rsn.h"
+@@ -14225,6 +14228,13 @@
+ 	if (os_strcmp(buf, "PING") == 0) {
+ 		os_memcpy(reply, "PONG\n", 5);
+ 		reply_len = 5;
++#ifdef CONFIG_DRIVER_MT76
++	} else if (os_strncmp(buf, "MT76_SURVEY ", 12) == 0 &&
++		   wpa_s->drv_priv && os_strcmp(wpa_s->driver->name, "mt76") == 0) {
++		reply_len = mt76_survey(wpa_s->drv_priv, buf + 12, reply, reply_size,
++					wpa_s->wpa_state == WPA_DISCONNECTED ||
++					wpa_s->wpa_state == WPA_INACTIVE);
++#endif
+ 	} else if (os_strcmp(buf, "IFNAME") == 0) {
+ 		reply_len = os_strlen(wpa_s->ifname);
+ 		os_memcpy(reply, wpa_s->ifname, reply_len);

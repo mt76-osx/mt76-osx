@@ -39,6 +39,8 @@ git -C "$SRC" cat-file -e "$HOSTAP_COMMIT^{commit}" 2>/dev/null ||
 	git -C "$SRC" fetch --quiet origin
 git -C "$SRC" checkout --quiet --force "$HOSTAP_COMMIT"
 
+git -C "$SRC" apply "$ROOT/scripts/mt76-survey.patch"
+
 cp "$ROOT/daemon/wpa/driver_mt76.c" "$SRC/src/drivers/"
 cp "$ROOT/daemon/wpa/l2_packet_mt76.c" "$SRC/src/l2_packet/"
 cp "$ROOT/daemon/wpa/mt76_daemon.h" "$SRC/src/drivers/"

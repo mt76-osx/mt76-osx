@@ -19,6 +19,11 @@ struct wlan_bss {
 	uint8_t ssid_len;
 	uint8_t *ies;		/* probe response if one was heard */
 	size_t ies_len;
+	/* Last beacon only, independent of the station's probe-response cache. */
+	uint64_t beacon_seen_ms;
+	uint16_t beacon_rx_freq;
+	uint8_t beacon_channel;
+	int8_t beacon_signal;
 	uint8_t *beacon_ies;
 	size_t beacon_ies_len;
 	bool have_probe_resp;

@@ -186,6 +186,27 @@ static void drain_tx(void)
 		;
 }
 
+static void test_passive_sweep(void)
+{
+	struct wlan_scan_request passive = { 0 };
+	int transmitted = 0;
+
+	CHECK(!wlan_scan(w, &passive));
+	for (int i = 0; i < 400 && !ev.scan_done; i++) {
+		now += 10;
+		wlan_poll(w);
+		if (dev.freq == 5180)
+			send_beacon(FC0_BEACON, BCAST);
+		while (fake_dev_pop(&dev))
+			transmitted++;
+	}
+	CHECK(ev.scan_done == 1);
+	CHECK(transmitted == 0);
+	const struct wlan_bss *b = wlan_bss_get(w, 0);
+	CHECK(b && b->beacon_seen_ms && b->beacon_rx_freq == 5180);
+	ev.scan_done = 0;
+}
+
 static void do_scan(void)
 {
 	struct wlan_scan_request req = { .n_ssids = 1 };
@@ -873,6 +894,7 @@ int main(void)
 	fake_dev_init(&dev);
 	w = wlan_new(&dev, &callbacks, NULL);
 
+	test_passive_sweep();
 	do_scan();
 	test_data_path();
 	wlan_deauthenticate(w, AP, REASON_LEAVING);

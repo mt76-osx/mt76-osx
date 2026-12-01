@@ -27,6 +27,9 @@ const char * mt76_default_firmware_dir(void);
 int mt76_power_start(void);
 void mt76_power_stop(void);
 
+int mt76_survey(void *priv, const char *request, char *reply, size_t size,
+		int station_idle);
+
 /* EAPOL between l2_packet_mt76.c and driver_mt76.c */
 void mt76_l2_rx_eapol(const uint8_t *src, const uint8_t *data, size_t len);
 int mt76_drv_send_eapol(const uint8_t *dst, const uint8_t *data, size_t len);

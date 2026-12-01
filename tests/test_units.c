@@ -369,6 +369,8 @@ static void test_bss(void)
 	n = beacon(f, FC0_PROBE_RESP, "hidden", 6);
 	b = bss_update(&t, f, n, 2437, -50, 200);
 	CHECK(b && b->ssid_len == 6 && b->have_probe_resp);
+	CHECK(b->beacon_seen_ms == 100 && b->beacon_rx_freq == 2412);
+	CHECK(b->beacon_signal == -50 && b->beacon_channel == 6);
 	n = beacon(f, FC0_BEACON, "", 6);
 	b = bss_update(&t, f, n, 2437, -50, 300);
 	CHECK(t.n == 1 && b->ssid_len == 6);
