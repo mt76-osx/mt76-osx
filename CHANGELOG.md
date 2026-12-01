@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.1
+
+- Fixes installing from the downloaded disk image: the driver service did not
+  start, because its files kept the download's quarantine flag and launchd
+  refuses a quarantined service. Installing now clears the flag, waits for an
+  old service to stop, and reports clearly if the service still won't start.
+- The menu bar app tells "installed but not running" apart from "waiting for
+  the adapter", and offers **Start Driver…** then. An install error is no longer
+  hidden once the driver files are in place.
+
+If 0.1.0 left the driver installed but not running: update MT76, then choose
+**Update Driver…** in its menu.
+
 ## 0.1.0
 
 First public release, for Apple silicon Macs with macOS 14 or later. Tested on

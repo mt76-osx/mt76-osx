@@ -18,6 +18,7 @@ final class ServiceInstaller: ObservableObject {
         case notInstalled
         case outdated(String)     // the installed version
         case current
+        case stopped              // current, but launchd has not loaded the service
     }
 
     @Published private(set) var state: State = .unavailable
@@ -56,7 +57,26 @@ final class ServiceInstaller: ObservableObject {
             state = .notInstalled
             return
         }
-        state = installed == version ? .current : .outdated(installed)
+        guard installed == version else {
+            state = .outdated(installed)
+            return
+        }
+        state = Self.serviceLoaded() ? .current : .stopped
+    }
+
+    static let label = "org.mt76osx.mt76d"
+
+    /// Whether launchd has the service, running or waiting for the adapter.
+    /// launchctl print works without root.
+    private static func serviceLoaded() -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = ["print", "system/\(label)"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return true }
+        process.waitUntilExit()
+        return process.terminationStatus == 0
     }
 
     /// The service's files point at /Applications/MT76.app.

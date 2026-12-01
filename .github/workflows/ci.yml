@@ -59,7 +59,13 @@ jobs:
           mkdir -p "$stage/unpack"
           tar -C "$stage/unpack" -xzf dist/mt76-osx-macos-arm64.tar.gz
           installer="$(echo "$stage"/unpack/mt76-osx-*/install.sh)"
+          # As a browser download leaves them: launchd refuses quarantined plists.
+          xattr -w -r com.apple.quarantine "0083;00000000;Safari;" "$stage/unpack"
           DESTDIR="$stage/root" "$installer"
+          if xattr -r "$stage/root" | grep com.apple.quarantine; then
+            echo "::error::installed files are still quarantined"
+            exit 1
+          fi
           test -x "$stage/root/usr/local/mt76/libexec/mt76wland"
           test -f "$stage/root/usr/local/mt76/share/mt76/firmware/mt7662.bin"
           plutil -lint "$stage/root/Library/LaunchDaemons/org.mt76osx.mt76d.plist" \

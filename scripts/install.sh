@@ -67,6 +67,9 @@ fi
 
 dest() { echo "$DESTDIR$1"; }
 owned() {
+	# Files from a downloaded disk image keep its quarantine flag through every
+	# copy, and launchd refuses a quarantined plist ("Bootstrap failed: 5").
+	xattr -dr com.apple.quarantine "$@" 2>/dev/null || true
 	# Installed files belong to root; a staging copy keeps its owner.
 	[ -z "$DESTDIR" ] && chown -R root:wheel "$@"
 	chmod -R go-w "$@"
@@ -76,6 +79,11 @@ if [ -z "$DESTDIR" ]; then
 	if launchctl print "system/$LABEL" >/dev/null 2>&1; then
 		echo "stopping the running service"
 		launchctl bootout "system/$LABEL" 2>/dev/null || true
+		# bootout returns before launchd has let go of the label.
+		for _ in 1 2 3 4 5 6 7 8 9 10; do
+			launchctl print "system/$LABEL" >/dev/null 2>&1 || break
+			sleep 1
+		done
 	fi
 	if pgrep -qf 'mt76wland -D mt76'; then
 		fail "mt76wland is already running (started by hand?). Stop it first:" \
@@ -87,7 +95,6 @@ echo "installing to $(dest $PREFIX)"
 mkdir -p "$(dest /usr/local)"
 rm -rf "$(dest $PREFIX).new"
 ditto "$PAYLOAD" "$(dest $PREFIX).new"
-xattr -dr com.apple.quarantine "$(dest $PREFIX).new" 2>/dev/null || true
 owned "$(dest $PREFIX).new"
 chmod 755 "$(dest $PREFIX).new"
 rm -rf "$(dest $PREFIX).old"
@@ -109,7 +116,6 @@ if [ -n "$APP_SRC" ]; then
 	mkdir -p "$(dest /Applications)"
 	rm -rf "$(dest /Applications/MT76.app)"
 	ditto "$APP_SRC" "$(dest /Applications/MT76.app)"
-	xattr -dr com.apple.quarantine "$(dest /Applications/MT76.app)" 2>/dev/null || true
 	owned "$(dest /Applications/MT76.app)"
 fi
 # The login item starts /Applications/MT76.app, so only when it is there.
@@ -140,8 +146,18 @@ if [ -n "$DESTDIR" ] || [ "$start" = 0 ]; then
 	exit 0
 fi
 
-launchctl bootstrap system "/Library/LaunchDaemons/$LABEL.plist"
 launchctl enable "system/$LABEL"
+started=0
+for _ in 1 2 3 4 5; do
+	if why="$(launchctl bootstrap system "/Library/LaunchDaemons/$LABEL.plist" 2>&1)"; then
+		started=1
+		break
+	fi
+	launchctl print "system/$LABEL" >/dev/null 2>&1 && { started=1; break; }
+	sleep 2
+done
+[ "$started" = 1 ] || fail "launchd would not start the service: $why" \
+	"(see: sudo launchctl bootstrap system /Library/LaunchDaemons/$LABEL.plist)"
 # Run from the app, the app is already showing; restarting it would end the
 # process that asked for this installation.
 if [ "$from_app" = 0 ] && [ -d /Applications/MT76.app ]; then

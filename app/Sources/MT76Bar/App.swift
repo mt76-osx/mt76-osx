@@ -84,6 +84,8 @@ struct Panel: View {
             return "The MT76 daemon is not running.\nStart it with scripts/mt76-up.sh."
         case .notInstalled:
             return "The USB Wi-Fi driver is not installed yet."
+        case .stopped:
+            return "The USB Wi-Fi driver is installed but not running."
         case .outdated, .current:
             return "Waiting for the adapter. Plug in your MT7612U or MT76x2U USB Wi-Fi adapter."
         }
@@ -91,14 +93,14 @@ struct Panel: View {
 
     @ViewBuilder private var serviceControls: some View {
         switch service.state {
-        case .notInstalled, .outdated:
+        case .notInstalled, .outdated, .stopped:
             VStack(alignment: .leading, spacing: 4) {
                 if case .outdated(let installed) = service.state {
                     Text("Driver \(installed) is installed; this app brings \(service.version).")
                         .font(.caption)
                 }
                 HStack {
-                    Button(service.state == .notInstalled ? "Install Driver…" : "Update Driver…") {
+                    Button(serviceAction) {
                         service.install()
                     }
                     .disabled(service.working)
@@ -110,7 +112,19 @@ struct Panel: View {
                 }
             }
         case .unavailable, .current:
-            EmptyView()
+            // A failure that still left the files in place.
+            if let message = service.message {
+                Text(message).font(.caption).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var serviceAction: String {
+        switch service.state {
+        case .notInstalled: return "Install Driver…"
+        case .stopped: return "Start Driver…"
+        default: return "Update Driver…"
         }
     }
 
