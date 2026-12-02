@@ -5,3 +5,4 @@ dext/MT76.xcodeproj/
 dist/
 app/.swiftpm/
 scripts/release.env
+__pycache__/
