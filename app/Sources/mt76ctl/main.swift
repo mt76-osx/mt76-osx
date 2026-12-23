@@ -9,9 +9,10 @@ usage: mt76ctl [--ctrl SOCKET] COMMAND
   status                 connection and adapter state
   scan                   list the networks in range
   connect NAME           join a network (asks for the password)
+      --open             the network has no password: anyone can read along,
+                         or put up another one with the same name
       --hidden           the network does not announce its name
       --wpa3             with --hidden: the network uses WPA3 only
-      --open             with --hidden: the network has no password
       --password-stdin   read the password from standard input
   disconnect             leave the network
   reconnect              rejoin a saved network
@@ -45,6 +46,19 @@ func table(_ networks: [Network]) {
     }
 }
 
+/// Lets Ctrl-C and the like undo an unfinished connection before we exit.
+func interruptible<T>(_ cancellation: Cancellation, _ work: () throws -> T) rethrows -> T {
+    let sources = [SIGINT, SIGTERM, SIGHUP].map { number -> DispatchSourceSignal in
+        signal(number, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
+        source.setEventHandler { cancellation.cancel() }
+        source.resume()
+        return source
+    }
+    defer { sources.forEach { $0.cancel() } }
+    return try work()
+}
+
 var arguments = Array(CommandLine.arguments.dropFirst())
 var socketPath: String?
 if arguments.first == "--ctrl" {
@@ -62,30 +76,27 @@ let flags = Set(arguments.filter { $0.hasPrefix("--") })
 let names = arguments.filter { !$0.hasPrefix("--") }
 
 do {
-    let client = try Client(path: socketPath)
+    let cancellation = Cancellation()
+    let client = try Client(path: socketPath, cancellation: cancellation)
     switch command {
     case "status":
         let status = try client.status()
-        let driver = try client.driverStatus()
-        print("state:    " + (status["wpa_state"] ?? "?"))
-        if status["wpa_state"] == "COMPLETED" {
-            print("network:  " + printable(status["ssid"] ?? "?"))
-            print("security: " + (status["key_mgmt"] ?? "?"))
-            print("channel:  \(driver["freq"] ?? "?") MHz, \(driver["width"] ?? "?") MHz wide")
-            print("signal:   \(driver["signal"] ?? "?") dBm")
-            print("rate:     tx \((Int(driver["tx_kbps"] ?? "") ?? 0) / 1000) Mbit/s, "
-                  + "rx \((Int(driver["rx_kbps"] ?? "") ?? 0) / 1000) Mbit/s")
+        print("state:    " + status.state)
+        if status.connected {
+            func text(_ value: Int?) -> String { value.map(String.init) ?? "?" }
+            print("network:  " + printable(status.name ?? "?"))
+            print("security: " + (status.keyManagement ?? "?"))
+            print("channel:  \(text(status.frequency)) MHz, \(text(status.width)) MHz wide")
+            print("signal:   \(text(status.signal)) dBm")
+            print("rate:     tx \(status.transmitRate) Mbit/s, rx \(status.receiveRate) Mbit/s")
         }
-        print("adapter:  " + (driver["adapter"] ?? "?"))
-        print("address:  " + (driver["mac"] ?? "?"))
-        print("traffic:  \(driver["tx_packets"] ?? "0") sent, "
-              + "\(driver["rx_packets"] ?? "0") received, "
-              + "\(driver["tx_failed"] ?? "0") failed")
-        var backend = "network:  backend \(driver["netif"] ?? "?")"
-        if let interface = driver["ifname"] { backend += ", interface \(interface)" }
-        if let phase = driver["test_phase"] {
-            backend += ", \(phase), ping \(driver["test_ping"] ?? "0/0")"
-        }
+        print("adapter:  " + (status.adapter ?? "?"))
+        print("address:  " + (status.address ?? "?"))
+        print("traffic:  \(status.packetsSent) sent, \(status.packetsReceived) received, "
+              + "\(status.packetsFailed) failed")
+        var backend = "network:  backend \(status.backend ?? "?")"
+        if let interface = status.interface { backend += ", interface \(interface)" }
+        if let test = status.linkTest { backend += ", \(test)" }
         print(backend)
     case "scan":
         table(try client.scan())
@@ -93,17 +104,29 @@ do {
         guard names.count == 1 else { fail(usage, code: 64) }
         let ssid = Data(names[0].utf8)
         let hidden = flags.contains("--hidden")
+        let open = flags.contains("--open")
         var security: Security
         if hidden {
-            security = flags.contains("--open") ? .open
+            security = open ? .open
                 : flags.contains("--wpa3") ? .wpa3 : .wpa2wpa3
         } else {
             var found = try client.scanResults().filter { $0.ssid == ssid }
             if found.isEmpty { found = try client.scan().filter { $0.ssid == ssid } }
-            guard let network = found.first else {
-                fail("no network named \(names[0]) is in range (use --hidden if it is hidden)")
+            let name = printable(names[0])
+            guard let network = Security.safest(found) else {
+                fail("no network named \(name) is in range (use --hidden if it is hidden)")
             }
-            security = network.security
+            if open {
+                guard found.contains(where: { $0.security == .open }) else {
+                    fail("\(name) is not an open network")
+                }
+                security = .open
+            } else if network.security == .open {
+                fail("\(name) has no password: anyone can read along, or have put it up. "
+                     + "To join it anyway, add --open")
+            } else {
+                security = network.security
+            }
         }
         var password: String?
         if security.needsPassword {
@@ -117,8 +140,10 @@ do {
             }
         }
         print("connecting to \(printable(names[0])) (\(security.rawValue))…")
-        try client.connect(ssid: ssid, password: password, security: security,
-                           hidden: hidden, progress: { print($0) })
+        try interruptible(cancellation) {
+            try client.connect(ssid: ssid, password: password, security: security,
+                               hidden: hidden, progress: { print($0) })
+        }
         print("connected")
     case "disconnect":
         try client.disconnect()
@@ -136,6 +161,8 @@ do {
     default:
         fail(usage, code: 64)
     }
+} catch let error as ControlError where error.reason == .cancelled {
+    fail("mt76ctl: \(error)", code: 130)
 } catch {
     fail("mt76ctl: \(error)")
 }

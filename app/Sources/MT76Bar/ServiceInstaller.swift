@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import Foundation
 import Security
+import ServiceManagement
 
 /// Installs or updates the driver service from the copy embedded in a release
 /// build of the app (Contents/Resources/driver), asking for an administrator
@@ -8,9 +9,8 @@ import Security
 ///
 /// The app in /Applications belongs to the user, so anything running as the
 /// user could change the installer inside it. As root, the app is therefore
-/// copied where only root can write, the copy is checked against the code
-/// signature requirement of this running app (for a release: the same
-/// Developer ID and identifier), and only the checked copy is run.
+/// copied where only root can write, the copy is checked to be the very build
+/// that is running now, and only the checked copy is run.
 @MainActor
 final class ServiceInstaller: ObservableObject {
     enum State: Equatable {
@@ -18,14 +18,18 @@ final class ServiceInstaller: ObservableObject {
         case notInstalled
         case outdated(String)     // the installed version
         case current
-        case stopped              // current, but launchd has not loaded the service
+        case stopped              // current, but the service is not running
     }
 
     @Published private(set) var state: State = .unavailable
     @Published private(set) var working = false
-    @Published var message: String?
+    @Published private(set) var message: String?
+    /// The service finds the adapter, but cannot get it to work.
+    @Published private(set) var adapterFailing = false
 
-    static let installedVersionFile = "/usr/local/mt76/share/mt76/VERSION"
+    private static let installedVersionFile = "/usr/local/mt76/share/mt76/VERSION"
+    /// One word from mt76-up about what it is doing.
+    private static let serviceStatusFile = "/var/run/mt76.status"
 
     private let script = Bundle.main.resourceURL?
         .appendingPathComponent("driver/install.sh")
@@ -33,6 +37,7 @@ final class ServiceInstaller: ObservableObject {
 
     init() {
         refresh()
+        Self.leaveLoginToAgent()
         // After the app updated itself, bring the driver up to the same
         // version: ask once per version, right away, since the user just
         // agreed to the update. Declining leaves the Update Driver button.
@@ -47,13 +52,18 @@ final class ServiceInstaller: ObservableObject {
 
     private static let askedKey = "driverUpdateOfferedFor"
 
+    private static func word(in file: String) -> String? {
+        (try? String(contentsOfFile: file, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     func refresh() {
+        adapterFailing = Self.word(in: Self.serviceStatusFile) == "failing"
         guard let script, FileManager.default.isExecutableFile(atPath: script.path) else {
             state = .unavailable
             return
         }
-        guard let installed = try? String(contentsOfFile: Self.installedVersionFile, encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines), !installed.isEmpty else {
+        guard let installed = Self.word(in: Self.installedVersionFile), !installed.isEmpty else {
             state = .notInstalled
             return
         }
@@ -61,52 +71,94 @@ final class ServiceInstaller: ObservableObject {
             state = .outdated(installed)
             return
         }
-        state = Self.serviceLoaded() ? .current : .stopped
+        state = Self.serviceStopped() ? .stopped : .current
     }
 
-    static let label = "org.mt76osx.mt76d"
+    private static let label = "org.mt76osx.mt76d"
 
-    /// Whether launchd has the service, running or waiting for the adapter.
-    /// launchctl print works without root.
-    private static func serviceLoaded() -> Bool {
+    /// Whether launchd does not have the service, or has it but leaves it off,
+    /// as after "mt76ctl stop". launchctl print works without root.
+    private static func serviceStopped() -> Bool {
         let process = Process()
+        let output = Pipe()
         process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         process.arguments = ["print", "system/\(label)"]
-        process.standardOutput = FileHandle.nullDevice
+        process.standardOutput = output
         process.standardError = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return true }
+        guard (try? process.run()) != nil else { return false }
+        let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(),
+                          as: UTF8.self)
         process.waitUntilExit()
-        return process.terminationStatus == 0
+        return process.terminationStatus != 0 || text.split(separator: "\n").contains {
+            $0.trimmingCharacters(in: .whitespaces) == "state = not running"
+        }
     }
 
     /// The service's files point at /Applications/MT76.app.
-    var inApplications: Bool {
+    private var inApplications: Bool {
         Bundle.main.bundleURL.deletingLastPathComponent().path == "/Applications"
     }
 
-    /// Runs as root: $1 is the app, $2 the requirement its copy must meet.
+    /// Runs as root: $1 is the app, $2 the requirement its copy must meet. The
+    /// installer gets none of our environment, which the user controls.
     private static let rootScript = """
         set -eu
         work=$(/usr/bin/mktemp -d /private/var/tmp/mt76-install.XXXXXX)
         trap '/bin/rm -rf "$work"' EXIT
         /usr/bin/ditto "$1" "$work/MT76.app"
         /usr/bin/codesign --verify --strict --deep -R "=$2" "$work/MT76.app"
-        "$work/MT76.app/Contents/Resources/driver/install.sh" --from-app --app="$1"
+        /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+            "$work/MT76.app/Contents/Resources/driver/install.sh" --from-app
         """
 
-    /// The designated requirement of this running app, as text.
+    /// A requirement, as text, that only this very build of the app meets.
+    ///
+    /// The code signing API reads it from the bundle on disk, which may have
+    /// been replaced since the app started. So the running process, which the
+    /// kernel vouches for, must meet it as well.
     private static func ownRequirement() -> String? {
         var code: SecCode?
         var staticCode: SecStaticCode?
-        var requirement: SecRequirement?
-        var text: CFString?
+        var designated: SecRequirement?
+        var designatedText: CFString?
+        var information: CFDictionary?
         guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
               SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode,
-              SecCodeCopyDesignatedRequirement(staticCode, [], &requirement) == errSecSuccess,
-              let requirement,
-              SecRequirementCopyString(requirement, [], &text) == errSecSuccess, let text
+              SecCodeCopyDesignatedRequirement(staticCode, [], &designated) == errSecSuccess,
+              let designated,
+              SecRequirementCopyString(designated, [], &designatedText) == errSecSuccess,
+              let designatedText,
+              SecCodeCopySigningInformation(staticCode, [], &information) == errSecSuccess,
+              let hash = (information as? [CFString: Any])?[kSecCodeInfoUnique] as? Data
         else { return nil }
-        return text as String
+
+        let hex = hash.map { String(format: "%02x", $0) }.joined()
+        let text = "(\(designatedText)) and cdhash H\"\(hex)\""
+        var requirement: SecRequirement?
+        guard SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess,
+              let requirement,
+              SecCodeCheckValidity(code, [], requirement) == errSecSuccess
+        else { return nil }
+        return text
+    }
+
+    /// Whether install.sh has the app opened at every user's login. Then this
+    /// user's own login item goes, or the icon would be there twice.
+    @discardableResult
+    private static func leaveLoginToAgent() -> Bool {
+        let agent = "/Library/LaunchAgents/org.mt76osx.menubar.plist"
+        guard FileManager.default.fileExists(atPath: agent) else { return false }
+        if SMAppService.mainApp.status == .enabled {
+            try? SMAppService.mainApp.unregister()
+        }
+        return true
+    }
+
+    /// Opens the app at this user's logins, unless they have turned that off.
+    private static func openAtLogin() {
+        if !leaveLoginToAgent(), SMAppService.mainApp.status == .notRegistered {
+            try? SMAppService.mainApp.register()
+        }
     }
 
     func install() {
@@ -116,7 +168,8 @@ final class ServiceInstaller: ObservableObject {
             return
         }
         guard let requirement = Self.ownRequirement() else {
-            message = "This copy of MT76 is not properly signed; download it again."
+            message = "MT76 has changed since it was opened, or is not properly signed. "
+                + "Quit it and open it again; if that does not help, download it again."
             return
         }
         working = true
@@ -144,7 +197,9 @@ final class ServiceInstaller: ObservableObject {
             Task { @MainActor in
                 self.working = false
                 self.refresh()
-                if status != 0 {
+                if status == 0 {
+                    Self.openAtLogin()
+                } else {
                     // -128: the user cancelled the password prompt.
                     self.message = detail.contains("-128") ? nil
                         : "The driver could not be installed: "

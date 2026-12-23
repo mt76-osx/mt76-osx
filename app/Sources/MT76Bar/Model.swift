@@ -1,25 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import Foundation
+import AppKit
 import MT76Kit
 
 struct Snapshot: Sendable {
-    var status: [String: String] = [:]
-    var driver: [String: String] = [:]
-    var networks: [Network] = []
-
-    var connected: Bool { status["wpa_state"] == "COMPLETED" }
-    var ssid: String? { status["ssid"].map { String(decoding: decodeSSID($0[...]), as: UTF8.self) } }
+    var status: Status
+    var networks: [Network]
 }
 
 @MainActor
 final class Model: ObservableObject {
-    @Published var snapshot: Snapshot?   // nil while the daemon is not running
-    @Published var busy: String?
-    @Published var message: String?
+    @Published private(set) var snapshot: Snapshot?   // nil while the daemon does not answer
+    @Published private(set) var problem: ControlError.Reason?   // and why it does not
+    @Published private(set) var busy: String?
+    @Published private(set) var message: String?
 
     /// All daemon traffic happens here, so a slow answer never blocks the menu.
     private let queue = DispatchQueue(label: "mt76.client")
-    private var timer: Timer?
+    private let quitting = Cancellation()
     private var refreshing = false
 
     init() {
@@ -28,16 +25,34 @@ final class Model: ObservableObject {
             Task { @MainActor in self?.refresh() }
         }
         RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+        // An unfinished connection attempt has to put the daemon back in order.
+        let queue = queue, quitting = quitting
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
+            quitting.cancel()
+            let done = DispatchSemaphore(value: 0)
+            queue.async { done.signal() }
+            _ = done.wait(timeout: .now() + 3)
+        }
     }
 
-    nonisolated private static func read() -> Snapshot? {
-        do {
+    private typealias Reading = Result<Snapshot, Error>
+
+    nonisolated private static func read() -> Reading {
+        Reading {
             let client = try Client()
-            return Snapshot(status: try client.status(), driver: try client.driverStatus(),
-                            networks: try client.scanResults())
-        } catch {
-            return nil
+            return Snapshot(status: try client.status(), networks: try client.scanResults())
+        }
+    }
+
+    private func show(_ reading: Reading) {
+        switch reading {
+        case .success(let snapshot):
+            self.snapshot = snapshot
+            problem = nil
+        case .failure(let error):
+            snapshot = nil
+            problem = (error as? ControlError)?.reason ?? .other
         }
     }
 
@@ -45,9 +60,9 @@ final class Model: ObservableObject {
         guard !refreshing, busy == nil else { return }
         refreshing = true
         queue.async {
-            let snapshot = Self.read()
+            let reading = Self.read()
             Task { @MainActor in
-                self.snapshot = snapshot
+                self.show(reading)
                 self.refreshing = false
             }
         }
@@ -57,17 +72,18 @@ final class Model: ObservableObject {
         guard busy == nil else { return }
         busy = label
         message = nil
+        let quitting = quitting
         queue.async {
             var failure: String?
             do {
-                try work(try Client())
+                try work(try Client(cancellation: quitting))
             } catch {
                 failure = "\(error)"
             }
-            let snapshot = Self.read()
+            let reading = Self.read()
             let result = failure
             Task { @MainActor in
-                self.snapshot = snapshot
+                self.show(reading)
                 self.message = result
                 self.busy = nil
             }

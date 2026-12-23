@@ -12,7 +12,7 @@ struct MT76BarApp: App {
         MenuBarExtra {
             Panel(model: model, updater: updater, service: service)
         } label: {
-            Image(systemName: model.snapshot?.connected == true ? "wifi.circle.fill"
+            Image(systemName: model.snapshot?.status.connected == true ? "wifi.circle.fill"
                   : model.snapshot == nil ? "wifi.slash" : "wifi.circle")
         }
         .menuBarExtraStyle(.window)
@@ -79,6 +79,9 @@ struct Panel: View {
 
     /// Why there is nothing to show.
     private var notRunning: String {
+        if model.problem == .noPermission {
+            return "Only administrators can control the USB Wi-Fi driver on this Mac."
+        }
         switch service.state {
         case .unavailable:
             return "The MT76 daemon is not running.\nStart it with scripts/mt76-up.sh."
@@ -87,7 +90,9 @@ struct Panel: View {
         case .stopped:
             return "The USB Wi-Fi driver is installed but not running."
         case .outdated, .current:
-            return "Waiting for the adapter. Plug in your MT7612U or MT76x2U USB Wi-Fi adapter."
+            return service.adapterFailing
+                ? "The USB Wi-Fi adapter does not respond. Unplug it and plug it back in."
+                : "Waiting for the adapter. Plug in your MT7612U or MT76x2U USB Wi-Fi adapter."
         }
     }
 
@@ -129,11 +134,11 @@ struct Panel: View {
     }
 
     @ViewBuilder private var header: some View {
-        if let snapshot = model.snapshot, snapshot.connected {
+        if let status = model.snapshot?.status, status.connected {
             HStack(alignment: .top) {
                 VStack(alignment: .leading) {
-                    Text(snapshot.ssid ?? "Connected").font(.headline)
-                    Text(detail(snapshot)).font(.caption).foregroundStyle(.secondary)
+                    Text(status.name ?? "Connected").font(.headline)
+                    Text(detail(status)).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Disconnect") { model.disconnect() }.disabled(model.busy != nil)
@@ -147,12 +152,12 @@ struct Panel: View {
         }
     }
 
-    private func detail(_ snapshot: Snapshot) -> String {
-        let driver = snapshot.driver
-        let rate = (Int(driver["tx_kbps"] ?? "") ?? 0) / 1000
-        var parts = ["\(driver["freq"] ?? "?") MHz", "\(driver["signal"] ?? "?") dBm"]
-        if rate > 0 { parts.append("\(rate) Mbit/s") }
-        if let interface = driver["ifname"] { parts.append(interface) }
+    private func detail(_ status: Status) -> String {
+        var parts: [String] = []
+        if let frequency = status.frequency { parts.append("\(frequency) MHz") }
+        if let signal = status.signal { parts.append("\(signal) dBm") }
+        if status.transmitRate > 0 { parts.append("\(status.transmitRate) Mbit/s") }
+        if let interface = status.interface { parts.append(interface) }
         return parts.joined(separator: " · ")
     }
 
@@ -163,7 +168,8 @@ struct Panel: View {
                     Text("No networks found yet").foregroundStyle(.secondary)
                 }
                 ForEach(snapshot.networks) { network in
-                    row(network, current: snapshot.connected && snapshot.ssid == network.name)
+                    row(network, current: snapshot.status.connected
+                        && snapshot.status.ssid == network.ssid)
                 }
             }
         }
@@ -200,7 +206,8 @@ struct Panel: View {
                 HStack {
                     SecureField("Password", text: $password)
                         .onSubmit { join(network) }
-                    Button("Join") { join(network) }.disabled(password.count < 8)
+                    Button("Join") { join(network) }
+                        .disabled(Client.problem(withPassword: password) != nil)
                 }
             }
         }
@@ -221,7 +228,7 @@ struct Panel: View {
     }
 
     private func join(_ network: Network) {
-        guard password.count >= 8 else { return }
+        guard Client.problem(withPassword: password) == nil else { return }
         model.connect(network, password: password)
         password = ""
         selected = nil

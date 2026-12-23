@@ -5,7 +5,7 @@ import SystemExtensions
 /// Asks macOS to install the driver extension embedded in this app. Only the
 /// Xcode build (dext/project.yml) has one, and it must be properly signed.
 final class DriverInstaller: NSObject, ObservableObject, OSSystemExtensionRequestDelegate {
-    @Published var status: String?
+    @Published private(set) var status: String?
 
     /// The identifier of the embedded extension, if there is one.
     static let identifier: String? = {

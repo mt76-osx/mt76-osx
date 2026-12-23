@@ -3,20 +3,27 @@ import Darwin
 import Foundation
 
 public struct ControlError: Error, CustomStringConvertible, LocalizedError {
+    public enum Reason: Sendable { case notRunning, noPermission, cancelled, other }
+
     public let description: String
+    public let reason: Reason
     public var errorDescription: String? { description }
-    public init(_ description: String) { self.description = description }
+
+    init(_ description: String, _ reason: Reason = .other) {
+        self.description = description
+        self.reason = reason
+    }
 }
 
 /// One connection to the daemon's control socket (wpa_supplicant's protocol:
 /// text commands over Unix datagrams). Not thread safe.
-public final class ControlSocket {
+final class ControlSocket {
     private let fd: Int32
     private let localPath: String
     private static var counter = 0
     private static let counterLock = NSLock()
 
-    public init(path: String) throws {
+    init(path: String) throws {
         Self.counterLock.lock()
         Self.counter += 1
         let serial = Self.counter
@@ -43,9 +50,10 @@ public final class ControlSocket {
             try Self.withAddress(path) { address, length in
                 guard Darwin.connect(fd, address, length) == 0 else {
                     let denied = errno == EACCES || errno == EPERM
-                    throw ControlError(denied
-                        ? "no permission to use \(path)"
-                        : "the daemon is not running (\(path): \(Self.errorText()))")
+                    throw denied
+                        ? ControlError("no permission to use \(path)", .noPermission)
+                        : ControlError("the daemon is not running (\(path): \(Self.errorText()))",
+                                       .notRunning)
                 }
             }
         } catch {
@@ -90,8 +98,7 @@ public final class ControlSocket {
     }
 
     /// Sends a command and returns the reply, skipping event messages.
-    @discardableResult
-    public func request(_ command: String, timeout: TimeInterval = 5) throws -> String {
+    func request(_ command: String, timeout: TimeInterval = 5) throws -> String {
         let bytes = Array(command.utf8)
         guard send(fd, bytes, bytes.count, 0) == bytes.count else {
             throw ControlError("cannot reach the daemon: \(Self.errorText())")
@@ -106,7 +113,7 @@ public final class ControlSocket {
     }
 
     /// For commands that answer OK.
-    public func command(_ command: String) throws {
+    func command(_ command: String) throws {
         let reply = try request(command)
         guard reply.hasPrefix("OK") else {
             // Never echo the command: it may carry a password.
@@ -116,10 +123,10 @@ public final class ControlSocket {
     }
 
     /// Subscribes this connection to events.
-    public func attach() throws { try command("ATTACH") }
+    func attach() throws { try command("ATTACH") }
 
     /// The next event without its priority prefix, or nil on timeout.
-    public func nextEvent(timeout: TimeInterval) -> String? {
+    func nextEvent(timeout: TimeInterval) -> String? {
         guard let message = receive(timeout: timeout) else { return nil }
         if message.hasPrefix("<"), let end = message.firstIndex(of: ">") {
             return String(message[message.index(after: end)...])
