@@ -2,6 +2,10 @@
 
 ## 0.1.2
 
+- The menu bar app starts again on macOS 27.3, where 0.1.1 can crash every time
+  it opens. It cannot update itself then: download this version and drag it to
+  Applications, then choose **Update Driver…** in its menu.
+
 Connections:
 
 - Downloads no longer stall when the access point changes the encryption key.
