@@ -27,10 +27,11 @@ struct mt_dev {
 	struct fake_tx txq[FAKE_TXQ];
 	int tx_head, tx_tail;
 	int freq, center, width;
-	bool scanning;
+	int fail_tunes;		/* how many channel changes are to fail */
+	uint64_t *clock;	/* if set, a full channel change takes tune_ms */
+	int tune_ms;
+	bool no_vht;
 	bool sta;
-	uint8_t sta_addr[6];
-	uint8_t bssid[6];
 	bool rx_ba[16];
 	bool pair_key, group_key[4];
 	int pair_installs, group_installs;

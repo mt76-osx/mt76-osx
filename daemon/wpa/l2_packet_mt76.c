@@ -15,7 +15,6 @@ struct l2_packet_data {
 	void (*rx_callback)(void *ctx, const u8 *src_addr,
 			    const u8 *buf, size_t len);
 	void *rx_callback_ctx;
-	unsigned short protocol;
 	int l2_hdr;
 	u8 own_addr[ETH_ALEN];
 };
@@ -58,7 +57,6 @@ struct l2_packet_data * l2_packet_init(
 		return NULL;
 	l2->rx_callback = rx_callback;
 	l2->rx_callback_ctx = rx_callback_ctx;
-	l2->protocol = protocol;
 	l2->l2_hdr = l2_hdr;
 	if (own_addr)
 		os_memcpy(l2->own_addr, own_addr, ETH_ALEN);

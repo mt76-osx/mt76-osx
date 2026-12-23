@@ -95,7 +95,53 @@ static void deliver_mpdu(void *ctx, uint8_t *f, size_t len, uint64_t pn,
 		w->stats.rx_dropped++;
 }
 
-static void rx_data(wlan *w, struct mt_rx_info *rx)
+/*
+ * Decrypts a protected frame, or checks what the adapter did with it. The
+ * caller checks the packet number, for data only once it is back in order.
+ */
+static bool unprotect(wlan *w, const struct mt_rx_info *rx, size_t hdrlen,
+		      uint32_t epoch, size_t *len, uint64_t *pn, int *key_idx)
+{
+	uint8_t *f = rx->frame;
+	bool group = addr_is_group(f + 4);
+	const struct wlan_key *k;
+	size_t n;
+
+	if (rx->bad_crypto)
+		goto fail;
+	if (rx->decrypted) {
+		if (!rx->has_pn || rx->iv_present)
+			goto fail;
+		k = group ? &w->gtk[rx->key_idx & 3] : &w->ptk;
+		if (epoch < k->rx_epoch) {
+			/* decrypted with the key that this one replaced */
+			w->stats.rx_dropped++;
+			return false;
+		}
+		*pn = rx->pn;
+		*key_idx = rx->key_idx & 3;
+		return true;
+	}
+
+	if (*len < hdrlen + CCMP_HDR_LEN + CCMP_MIC_LEN)
+		goto fail;
+	*key_idx = f[hdrlen + 3] >> 6;
+	k = group ? &w->gtk[*key_idx] : &w->ptk;
+	if (k->alg != WLAN_KEY_CCMP)
+		goto fail;
+	n = ccmp_unprotect(k->key, f, *len, hdrlen, pn);
+	if (!n)
+		goto fail;
+	*len = n;
+	w->stats.rx_sw_decrypted++;
+	return true;
+
+fail:
+	w->stats.rx_decrypt_errors++;
+	return false;
+}
+
+static void rx_data(wlan *w, struct mt_rx_info *rx, uint32_t epoch)
 {
 	uint8_t *f = rx->frame;
 	size_t len = rx->len, hdrlen;
@@ -146,49 +192,28 @@ static void rx_data(wlan *w, struct mt_rx_info *rx)
 		w->stats.rx_dropped++;
 		return;
 	}
-	if (!group) {
-		if ((f[1] & FC1_RETRY) &&
-		    w->last_seqctl[tid] == (uint32_t)seqctl + 1)
-			return;
-		w->last_seqctl[tid] = (uint32_t)seqctl + 1;
+	/*
+	 * With a pairwise key, nothing for us alone comes in the clear. Such a
+	 * frame is forged, and must not get to move the reorder window.
+	 */
+	if (!group && !(f[1] & FC1_PROTECTED) &&
+	    w->ptk.alg != WLAN_KEY_NONE) {
+		w->stats.rx_dropped++;
+		return;
 	}
+	if (!group && (f[1] & FC1_RETRY) &&
+	    w->last_seqctl[tid] == (uint32_t)seqctl + 1)
+		return;
 
 	if (f[1] & FC1_PROTECTED) {
 		int key_idx;
 
-		if (rx->bad_crypto) {
-			w->stats.rx_decrypt_errors++;
+		if (!unprotect(w, rx, hdrlen, epoch, &len, &pn, &key_idx))
 			return;
-		}
-		if (rx->decrypted) {
-			if (!rx->has_pn || rx->iv_present) {
-				w->stats.rx_decrypt_errors++;
-				return;
-			}
-			pn = rx->pn;
-			key_idx = rx->key_idx;
-		} else {
-			const struct wlan_key *k;
-			size_t n;
-
-			if (len < hdrlen + CCMP_HDR_LEN + CCMP_MIC_LEN)
-				return;
-			key_idx = f[hdrlen + 3] >> 6;
-			k = group ? &w->gtk[key_idx] : &w->ptk;
-			if (k->alg != WLAN_KEY_CCMP) {
-				w->stats.rx_decrypt_errors++;
-				return;
-			}
-			n = ccmp_unprotect(k->key, f, len, hdrlen, &pn);
-			if (!n) {
-				w->stats.rx_decrypt_errors++;
-				return;
-			}
-			len = n;
-			w->stats.rx_sw_decrypted++;
-		}
 		flags |= RXF_PROTECTED | (key_idx << RXF_KEY_SHIFT);
 	}
+	if (!group)
+		w->last_seqctl[tid] = (uint32_t)seqctl + 1;
 	if (group)
 		flags |= RXF_GROUP;
 
@@ -224,10 +249,6 @@ static void handle_block_ack(wlan *w, const uint8_t *body, size_t len)
 		uint16_t status = STATUS_SUCCESS;
 		uint8_t resp[9];
 
-		if (!size || size > REORDER_MAX_WINDOW)
-			size = REORDER_MAX_WINDOW;
-		while (size & (size - 1))
-			size &= size - 1;
 		w->stats.addba_received++;
 		if (!w->ap.ht || !(param & 0x0002) || tid > 7) {
 			status = 37; /* request declined */
@@ -238,8 +259,12 @@ static void handle_block_ack(wlan *w, const uint8_t *body, size_t len)
 
 		if (status == STATUS_SUCCESS) {
 			wlan_stop_rx_ba(w, tid, true);
+			/* A frame it delivered may have ended the connection. */
+			if (w->state != WLAN_ASSOCIATED)
+				return;
 			reorder_start(&w->reorder[tid], ssn, size,
 				      deliver_mpdu, w);
+			size = w->reorder[tid].size;
 			mt_dev_set_rx_ba(w->dev, tid, true);
 		}
 		resp[0] = ACTION_BLOCK_ACK;
@@ -255,7 +280,7 @@ static void handle_block_ack(wlan *w, const uint8_t *body, size_t len)
 			       body[2] == w->txba.token;
 		bool ours = false;
 
-		for (unsigned int i = 0; i < 4 && i < w->txba.n_sent; i++)
+		for (unsigned int i = 0; i < TXBA_TOKENS && i < w->txba.n_sent; i++)
 			ours |= w->txba.sent[i] == body[2];
 		if (!ours) {
 			w->stats.addba_unmatched++;
@@ -295,9 +320,7 @@ static void handle_block_ack(wlan *w, const uint8_t *body, size_t len)
 		if (param & 0x0800) { /* sent by the originator */
 			wlan_stop_rx_ba(w, tid, true);
 		} else if (tid == 0) {
-			w->txba.state = TXBA_IDLE;
-			w->txba.tries = 0;
-			w->txba.deadline = wlan_now(w) + 10000;
+			wlan_txba_ended(w);
 		}
 	}
 }
@@ -311,7 +334,7 @@ static void check_beacon(wlan *w, const uint8_t *ies, size_t len)
 
 	e = ie_find(ies, len, EID_CHANNEL_SWITCH, &elen);
 	if (e && elen >= 3) {
-		int freq = w->freq < 3000 ? 2407 + 5 * e[1] : 5000 + 5 * e[1];
+		int freq = channel_freq(w->freq > 3000, e[1]);
 
 		if (freq != w->freq) {
 			/* Reconnecting is simpler than following along. */
@@ -335,12 +358,6 @@ static void check_beacon(wlan *w, const uint8_t *ies, size_t len)
 		w->ap.have_wmm_params = true;
 		wlan_apply_edca(w);
 	}
-}
-
-static bool robust_action(uint8_t c)
-{
-	return c != ACTION_PUBLIC && c != ACTION_HT && c != 11 && c != 15 &&
-	       c != 21 && c != 127;
 }
 
 /*
@@ -414,12 +431,11 @@ static void handle_disconnect(wlan *w, const uint8_t *f, size_t len,
 			   ies_len);
 }
 
-static void rx_mgmt(wlan *w, struct mt_rx_info *rx)
+static void rx_mgmt(wlan *w, struct mt_rx_info *rx, uint32_t epoch)
 {
 	uint8_t *f = rx->frame;
 	size_t len = rx->len;
 	uint8_t subtype;
-	bool off_channel = w->scan.active && w->scan.off_channel;
 	bool secure = false;
 	uint16_t seqctl;
 
@@ -428,16 +444,12 @@ static void rx_mgmt(wlan *w, struct mt_rx_info *rx)
 	subtype = f[0] & FC0_SUBTYPE_MASK;
 
 	if (subtype == FC0_BEACON || subtype == FC0_PROBE_RESP) {
-		int rx_freq = off_channel ? w->scan.cur_freq :
-			      w->scan.active && w->state == WLAN_IDLE ?
-				      w->scan.cur_freq : w->freq;
-
 		if (subtype == FC0_PROBE_RESP && addr_equal(f + 4, w->mac))
 			w->stats.rx_probe_responses++;
-		if (rx_freq)
-			bss_update(&w->bss, f, len, rx_freq, rx->signal,
+		if (w->tuned_freq)
+			bss_update(&w->bss, f, len, w->tuned_freq, rx->signal,
 				   wlan_now(w));
-		if (w->state != WLAN_IDLE && !off_channel &&
+		if (w->state != WLAN_IDLE && !wlan_off_channel(w) &&
 		    addr_equal(f + 10, w->bssid) &&
 		    addr_equal(f + 16, w->bssid)) {
 			w->last_rx_ap = wlan_now(w);
@@ -468,26 +480,15 @@ static void rx_mgmt(wlan *w, struct mt_rx_info *rx)
 
 	if (f[1] & FC1_PROTECTED) {
 		uint64_t pn;
+		int key_idx;
 
 		if (addr_is_group(f + 4) || !wlan_mfp_active(w) ||
 		    rx->bad_crypto) {
 			w->stats.rx_mgmt_protected_dropped++;
 			return;
 		}
-		if (rx->decrypted) {
-			if (!rx->has_pn || rx->iv_present)
-				return;
-			pn = rx->pn;
-		} else {
-			size_t n = ccmp_unprotect(w->ptk.key, f, len,
-						  WLAN_HDR_LEN, &pn);
-
-			if (!n) {
-				w->stats.rx_decrypt_errors++;
-				return;
-			}
-			len = n;
-		}
+		if (!unprotect(w, rx, WLAN_HDR_LEN, epoch, &len, &pn, &key_idx))
+			return;
 		if (pn <= w->ptk_rx_mgmt_pn) {
 			w->stats.rx_replays++;
 			return;
@@ -517,7 +518,7 @@ static void rx_mgmt(wlan *w, struct mt_rx_info *rx)
 		category = f[WLAN_HDR_LEN];
 		w->stats.rx_action++;
 		w->stats.last_action_category = category;
-		if (wlan_mfp_active(w) && robust_action(category)) {
+		if (wlan_mfp_active(w) && action_is_robust(category)) {
 			if (addr_is_group(f + 4)) {
 				len = check_bip(w, f, len);
 				if (len <= WLAN_HDR_LEN)
@@ -557,7 +558,7 @@ static void rx_control(wlan *w, const struct mt_rx_info *rx)
 	reorder_move(&w->reorder[tid], get_le16(f + 18) >> 4);
 }
 
-void wlan_rx(wlan *w, uint8_t *buf, size_t len)
+void wlan_rx(wlan *w, uint8_t *buf, size_t len, uint32_t epoch)
 {
 	struct mt_rx_info rx;
 
@@ -566,13 +567,13 @@ void wlan_rx(wlan *w, uint8_t *buf, size_t len)
 
 	switch (rx.frame[0] & FC0_TYPE_MASK) {
 	case FC0_TYPE_MGMT:
-		rx_mgmt(w, &rx);
+		rx_mgmt(w, &rx, epoch);
 		break;
 	case FC0_TYPE_CTRL:
 		rx_control(w, &rx);
 		break;
 	case FC0_TYPE_DATA:
-		rx_data(w, &rx);
+		rx_data(w, &rx, epoch);
 		break;
 	}
 }

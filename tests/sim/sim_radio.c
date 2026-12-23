@@ -133,8 +133,7 @@ void mt_dev_close(mt_dev *d)
 
 bool mt_dev_gone(const mt_dev *d) { return false; }
 void mt_dev_macaddr(const mt_dev *d, uint8_t out[6]) { memcpy(out, d->mac, 6); }
-void mt_dev_set_macaddr(mt_dev *d, const uint8_t a[6]) { memcpy(d->mac, a, 6); }
-uint32_t mt_dev_asic_rev(const mt_dev *d) { return 0; }
+bool mt_dev_has_vht(const mt_dev *d) { return true; }
 const char *mt_dev_fw_version(const mt_dev *d) { return "simulated"; }
 
 int mt_dev_channel_count(const mt_dev *d) { return 3; }
@@ -142,10 +141,8 @@ int mt_dev_channel_count(const mt_dev *d) { return 3; }
 void mt_dev_channel_info(const mt_dev *d, int i, struct mt_chan_info *c)
 {
 	memset(c, 0, sizeof(*c));
-	c->band = MT_BAND_2G;
 	c->number = 1 + 5 * i;
 	c->freq = 2412 + 25 * i;
-	c->max_power_dbm = 20;
 }
 
 int mt_dev_find_channel(const mt_dev *d, int freq)
@@ -157,7 +154,6 @@ int mt_dev_find_channel(const mt_dev *d, int freq)
 }
 
 int mt_dev_start(mt_dev *d) { return 0; }
-void mt_dev_stop(mt_dev *d) {}
 
 int mt_dev_set_channel(mt_dev *d, int freq, enum mt_width width, int center,
 		       bool scanning)
@@ -169,7 +165,6 @@ int mt_dev_set_channel(mt_dev *d, int freq, enum mt_width width, int center,
 void mt_dev_scan_done(mt_dev *d) {}
 void mt_dev_calibrate(mt_dev *d, int rssi) {}
 void mt_dev_mac_check(mt_dev *d) {}
-void mt_dev_set_monitor(mt_dev *d, bool on) {}
 void mt_dev_set_bssid(mt_dev *d, const uint8_t *bssid) {}
 void mt_dev_set_bss_params(mt_dev *d, bool a, bool b, bool c, uint16_t m) {}
 void mt_dev_set_edca(mt_dev *d, enum mt_ac ac, int a, int b, int c, int t) {}
@@ -242,6 +237,7 @@ int mt_dev_tx(mt_dev *d, const uint8_t *frame, size_t len,
 		st->success = true;
 		st->ack_required = !p->no_ack;
 		st->rate = p->rate;
+		st->queued = mt_rate_index(&p->rate);
 	}
 	return 0;
 }
@@ -269,7 +265,6 @@ int mt_dev_parse_rx(mt_dev *d, uint8_t *buf, size_t len, struct mt_rx_info *out)
 	out->frame = buf;
 	out->len = len;
 	out->signal = -40;
-	out->wcid = 0xff;
 	out->rate.phy = MT_PHY_OFDM;
 
 	/* Like the chip, decrypt protected data; management is left alone. */

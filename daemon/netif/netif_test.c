@@ -4,7 +4,6 @@
  * resolves the router with ARP and pings it, then reports the result. The lease
  * is never configured on a host interface.
  */
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,7 +27,10 @@ struct netif_test {
 	uint64_t next, last_now;
 	uint64_t sent_at[PINGS];
 	double rtt_sum, rtt_max;
-	unsigned long frames_in;
+	struct {		/* waits for tick() */
+		uint8_t frame[NETIF_FRAME_MAX];
+		size_t len;
+	} reply;
 };
 
 static uint16_t rd16(const uint8_t *p) { return p[0] << 8 | p[1]; }
@@ -38,21 +40,6 @@ static uint32_t rd32(const uint8_t *p)
 }
 static void wr16(uint8_t *p, uint16_t v) { p[0] = v >> 8; p[1] = v; }
 static void wr32(uint8_t *p, uint32_t v) { wr16(p, v >> 16); wr16(p + 2, v); }
-
-static void say(struct netif_test *t, const char *fmt, ...)
-	__attribute__((format(printf, 2, 3)));
-
-static void say(struct netif_test *t, const char *fmt, ...)
-{
-	char line[200];
-	va_list ap;
-
-	va_start(ap, fmt);
-	vsnprintf(line, sizeof(line), fmt, ap);
-	va_end(ap);
-	if (t->log)
-		t->log(line);
-}
 
 #define IPFMT		"%u.%u.%u.%u"
 #define IPARG(a)	(a) >> 24, ((a) >> 16) & 255, ((a) >> 8) & 255, \
@@ -165,13 +152,6 @@ static void send_ping(struct netif_test *t, netif_tx_cb tx, void *ctx,
  * Replies are sent from tick(), so input() only records what has to happen
  * next; a pending ARP or echo request from the network is answered there too.
  */
-struct pending_reply {
-	uint8_t frame[NETIF_FRAME_MAX];
-	size_t len;
-};
-
-static struct pending_reply reply;
-
 static void handle_dhcp(struct netif_test *t, const uint8_t *b, size_t len)
 {
 	uint32_t yiaddr, router = 0, server = 0, mask = 0;
@@ -210,7 +190,7 @@ static void handle_dhcp(struct netif_test *t, const uint8_t *b, size_t len)
 		t->phase = REQUEST;
 		t->tries = 0;
 		t->next = 0;
-		say(t, "DHCP offer " IPFMT, IPARG(yiaddr));
+		netif_say(t->log, "DHCP offer " IPFMT, IPARG(yiaddr));
 	} else if (type == 5 && t->phase == REQUEST) {
 		t->ip = yiaddr;
 		if (router)
@@ -218,8 +198,9 @@ static void handle_dhcp(struct netif_test *t, const uint8_t *b, size_t len)
 		t->phase = ARP;
 		t->tries = 0;
 		t->next = 0;
-		say(t, "DHCP lease " IPFMT " mask " IPFMT " router " IPFMT,
-		    IPARG(t->ip), IPARG(t->netmask), IPARG(t->gateway));
+		netif_say(t->log,
+			  "DHCP lease " IPFMT " mask " IPFMT " router " IPFMT,
+			  IPARG(t->ip), IPARG(t->netmask), IPARG(t->gateway));
 	} else if (type == 6 && t->phase == REQUEST) {
 		t->phase = DISCOVER;
 		t->next = 0;
@@ -231,7 +212,6 @@ static void test_input(struct netif *n, const uint8_t *f, size_t len)
 	struct netif_test *t = (struct netif_test *)n;
 	uint16_t type;
 
-	t->frames_in++;
 	if (len < 42 || t->phase == OFF)
 		return;
 	type = rd16(f + 12);
@@ -246,7 +226,7 @@ static void test_input(struct netif *n, const uint8_t *f, size_t len)
 			t->next = 0;
 		} else if (t->ip && rd16(a + 6) == 1 && rd32(a + 24) == t->ip &&
 			   t->phase >= ARP) {
-			uint8_t *r = reply.frame;
+			uint8_t *r = t->reply.frame;
 
 			memcpy(r, a + 8, 6);
 			memcpy(r + 6, t->mac, 6);
@@ -256,7 +236,7 @@ static void test_input(struct netif *n, const uint8_t *f, size_t len)
 			memcpy(r + 22, t->mac, 6);
 			wr32(r + 28, t->ip);
 			memcpy(r + 32, a + 8, 10);
-			reply.len = 42;
+			t->reply.len = 42;
 		}
 		return;
 	}
@@ -298,11 +278,11 @@ static uint64_t test_tick(struct netif *n, uint64_t now, netif_tx_cb tx,
 	struct netif_test *t = (struct netif_test *)n;
 
 	t->last_now = now;
-	if (reply.len) {
-		size_t len = reply.len;
+	if (t->reply.len) {
+		size_t len = t->reply.len;
 
-		reply.len = 0;
-		tx(ctx, reply.frame, len);
+		t->reply.len = 0;
+		tx(ctx, t->reply.frame, len);
 	}
 	if (t->phase == OFF || t->phase >= DONE)
 		return 0;
@@ -314,8 +294,8 @@ static uint64_t test_tick(struct netif *n, uint64_t now, netif_tx_cb tx,
 	case REQUEST:
 	case ARP:
 		if (++t->tries > MAX_TRIES) {
-			say(t, "link test FAILED: no %s answer",
-			    t->phase == ARP ? "ARP" : "DHCP");
+			netif_say(t->log, "link test FAILED: no %s answer",
+				  t->phase == ARP ? "ARP" : "DHCP");
 			t->phase = FAILED;
 			return 0;
 		}
@@ -331,9 +311,9 @@ static uint64_t test_tick(struct netif *n, uint64_t now, netif_tx_cb tx,
 			t->next = now + (t->sent < PINGS ? PING_INTERVAL :
 							   RETRY_MS);
 		} else {
-			say(t, "link test %s: ping " IPFMT
-			    " %d/%d replies, rtt avg %.0f ms max %.0f ms",
-			    t->received ? "PASSED" : "FAILED",
+			netif_say(t->log, "link test %s: ping " IPFMT
+				  " %d/%d replies, rtt avg %.0f ms max %.0f ms",
+				  t->received ? "PASSED" : "FAILED",
 			    IPARG(t->gateway), t->received, PINGS,
 			    t->received ? t->rtt_sum / t->received : 0,
 			    t->rtt_max);
@@ -385,7 +365,6 @@ static void test_status(struct netif *n, char *buf, size_t len)
 }
 
 static const struct netif_ops test_ops = {
-	.name = "test",
 	.destroy = test_destroy,
 	.fd = test_fd,
 	.read = test_read,

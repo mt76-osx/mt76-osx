@@ -67,13 +67,18 @@ void reorder_start(struct reorder *r, uint16_t ssn, uint16_t size,
 	r->active = true;
 }
 
-void reorder_stop(struct reorder *r)
+void reorder_discard(struct reorder *r)
 {
 	for (int i = 0; i < REORDER_MAX_WINDOW; i++) {
 		free(r->slot[i].data);
 		r->slot[i].data = NULL;
 	}
 	r->stored = 0;
+}
+
+void reorder_stop(struct reorder *r)
+{
+	reorder_discard(r);
 	r->active = false;
 }
 

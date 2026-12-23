@@ -62,11 +62,6 @@ void mt_log(enum mt_log_level level, const char *fmt, ...)
 		tag[level], line);
 }
 
-ktime_t ktime_get_boottime(void)
-{
-	return (ktime_t)clock_gettime_nsec_np(CLOCK_MONOTONIC);
-}
-
 unsigned long mt_jiffies(void)
 {
 	return (unsigned long)(clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000);
@@ -212,21 +207,12 @@ static int mt76u_wr_rp(struct mt76_dev *dev, u32 base,
 	return 0;
 }
 
-static int mt76u_rd_rp(struct mt76_dev *dev, u32 base,
-		       struct mt76_reg_pair *rp, int len)
-{
-	for (int i = 0; i < len; i++)
-		rp[i].value = mt76u_rr(dev, base + rp[i].reg);
-	return 0;
-}
-
 const struct mt76_bus_ops mt_usb_bus_ops = {
 	.rr = mt76u_rr,
 	.wr = mt76u_wr,
 	.rmw = mt76u_rmw,
 	.write_copy = mt76u_write_copy,
 	.wr_rp = mt76u_wr_rp,
-	.rd_rp = mt76u_rd_rp,
 };
 
 void mt76u_single_wr(struct mt76_dev *dev, const u8 req, const u16 offset,
@@ -244,9 +230,8 @@ int mt76u_bulk_msg(struct mt76_dev *dev, void *data, int len, int *actual_len,
 {
 	int ret;
 
-	if (actual_len)
-		memset(data, 0, 4);
 	if (actual_len) {
+		memset(data, 0, 4);
 		ret = mt_usb_bulk_in(dev->transport, ep, data, len, timeout);
 		*actual_len = ret < 0 ? 0 : ret;
 	} else {
@@ -300,7 +285,6 @@ bool __mt76_poll_msec(struct mt76_dev *dev, u32 offset, u32 mask, u32 val,
  * Framing for a bulk OUT transfer: 4-byte TXINFO, payload, zero padding to a
  * 4-byte boundary and 4 zero bytes. Used by the vendored MCU code.
  */
-#undef HOST_PORT /* also a Mach macro */
 #include "mt76x02_dma.h"
 
 int mt76x02u_skb_dma_info(struct sk_buff *skb, int port, u32 flags)

@@ -12,11 +12,11 @@ static const uint8_t ext_rates_2g[] = { 0x30, 0x48, 0x60, 0x6c };
 static const uint8_t rates_5g[] = { 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60,
 				    0x6c };
 
-/* Our capabilities, matching what mt76x02_init_device() advertises. */
+/* Our capabilities, as upstream's mac80211.c advertises them for this chip. */
 #define OUR_HT_CAP		0x01ef	/* LDPC, 40 MHz, SGI, STBC */
 #define OUR_HT_CAP_40		0x0002
-#define OUR_HT_AMPDU		0x13	/* 64 KiB, 4 us density */
-#define OUR_VHT_CAP		0x338001b0u
+#define OUR_HT_AMPDU		0x03	/* 64 KiB, no minimum spacing */
+#define OUR_VHT_CAP		0x318001b0u	/* 64 KiB aggregates as well */
 #define OUR_VHT_MCS_MAP		0xfffa	/* two streams, MCS 0-9 */
 
 bool wlan_mfp_active(const wlan *w)
@@ -24,7 +24,7 @@ bool wlan_mfp_active(const wlan *w)
 	return w->mfp && w->ptk.alg == WLAN_KEY_CCMP;
 }
 
-struct mt_rate wlan_basic_rate(int freq)
+static struct mt_rate basic_rate(int freq)
 {
 	struct mt_rate r = { .phy = freq < 3000 ? MT_PHY_CCK : MT_PHY_OFDM,
 			     .mcs = 0, .nss = 1 };
@@ -57,17 +57,11 @@ size_t wlan_mgmt_hdr(uint8_t *out, uint8_t fc0, const uint8_t *da,
 	return WLAN_HDR_LEN;
 }
 
-static bool robust_category(uint8_t c)
-{
-	return c != ACTION_PUBLIC && c != ACTION_HT && c != 11 && c != 15 &&
-	       c != 21 && c != 127;
-}
-
 int wlan_tx_mgmt(wlan *w, const uint8_t *frame, size_t len, int freq)
 {
 	struct mt_tx_params p = {
 		.ac = MT_AC_VO,
-		.rate = wlan_basic_rate(freq),
+		.rate = basic_rate(freq),
 		.assign_seq = true,
 	};
 	uint8_t out[MGMT_BUF_LEN + 16];
@@ -84,7 +78,7 @@ int wlan_tx_mgmt(wlan *w, const uint8_t *frame, size_t len, int freq)
 
 	robust = subtype == FC0_DEAUTH || subtype == FC0_DISASSOC ||
 		 (subtype == FC0_ACTION && len > WLAN_HDR_LEN &&
-		  robust_category(frame[WLAN_HDR_LEN]));
+		  action_is_robust(frame[WLAN_HDR_LEN]));
 	if (robust && to_ap && wlan_mfp_active(w)) {
 		size_t n = ccmp_protect(w->ptk.key, ++w->mgmt_tx_pn,
 					w->ptk_idx, frame, len, WLAN_HDR_LEN,
@@ -171,7 +165,7 @@ int wlan_tx_probe_req(wlan *w, const uint8_t *da, const uint8_t *ssid,
 		n = add_ie(f, n, sizeof(f), EID_DS_PARAMS, &chan, 1);
 	}
 	n = add_ht_cap(f, n, sizeof(f), true);
-	if (freq > 3000)
+	if (freq > 3000 && w->has_vht)
 		n = add_vht_cap(f, n, sizeof(f));
 	n = add_raw(f, n, sizeof(f), extra, extra_len);
 	w->stats.tx_probe_requests++;
@@ -182,7 +176,7 @@ void wlan_tx_nullfunc(wlan *w, bool power_save)
 {
 	struct mt_tx_params p = {
 		.ac = MT_AC_VO,
-		.rate = wlan_basic_rate(w->freq),
+		.rate = basic_rate(w->freq),
 		.station = true,
 		.assign_seq = true,
 	};
@@ -197,9 +191,34 @@ void wlan_tx_deauth(wlan *w, uint16_t reason)
 {
 	uint8_t f[WLAN_HDR_LEN + 2];
 
+	if (wlan_go_home(w))
+		return;
 	wlan_mgmt_hdr(f, FC0_DEAUTH, w->bssid, w->mac, w->bssid);
 	put_le16_(f + WLAN_HDR_LEN, reason);
 	wlan_tx_mgmt(w, f, sizeof(f), w->freq);
+}
+
+/* The 5 GHz channels we can tune, as (first, count) pairs 20 MHz apart. */
+static size_t add_supported_channels(const wlan *w, uint8_t *buf, size_t off,
+				     size_t max)
+{
+	uint8_t e[2 * 16];
+	size_t n = 0;
+
+	for (int i = 0; i < mt_dev_channel_count(w->dev); i++) {
+		struct mt_chan_info c;
+
+		mt_dev_channel_info(w->dev, i, &c);
+		if (c.freq < 3000)
+			continue;
+		if (n && c.number == e[n - 2] + 4 * e[n - 1]) {
+			e[n - 1]++;
+		} else if (n < sizeof(e)) {
+			e[n++] = c.number;
+			e[n++] = 1;
+		}
+	}
+	return add_ie(buf, off, max, EID_SUPPORTED_CHANNELS, e, n);
 }
 
 size_t wlan_build_assoc_req(wlan *w, const struct wlan_assoc_request *req,
@@ -228,14 +247,11 @@ size_t wlan_build_assoc_req(wlan *w, const struct wlan_assoc_request *req,
 	n = add_ie(out, n, max, EID_SSID, req->ssid, req->ssid_len);
 	n = add_rates(out, n, max, req->freq);
 	if (capab & CAPAB_SPECTRUM_MGMT) {
-		static const uint8_t power[] = { 0, 20 };
-		/* (first channel, number of channels) pairs */
-		static const uint8_t channels[] = { 36, 8, 100, 12, 149, 5 };
+		static const uint8_t power[] = { 0, MT_MAX_TX_POWER_DBM };
 
 		n = add_ie(out, n, max, EID_PWR_CAPABILITY, power,
 			   sizeof(power));
-		n = add_ie(out, n, max, EID_SUPPORTED_CHANNELS, channels,
-			   sizeof(channels));
+		n = add_supported_channels(w, out, n, max);
 	}
 	n = add_raw(out, n, max, req->ies, req->ies_len);
 	if (ap->ht && ap->wmm) {
@@ -259,7 +275,7 @@ void wlan_tx_addba_request(wlan *w)
 	body[0] = ACTION_BLOCK_ACK;
 	body[1] = BA_ADDBA_REQ;
 	body[2] = w->txba.token;
-	w->txba.sent[w->txba.n_sent++ % 4] = w->txba.token;
+	w->txba.sent[w->txba.n_sent++ % TXBA_TOKENS] = w->txba.token;
 	/* immediate block ack, TID 0, 64 frames */
 	put_le16_(body + 3, 0x0002 | 64 << 6);
 	put_le16_(body + 5, 0);
@@ -272,24 +288,19 @@ int wlan_send_action(wlan *w, const uint8_t *dst, const uint8_t *body,
 		     size_t len)
 {
 	uint8_t f[MGMT_BUF_LEN];
+	int ret;
 
 	if (!len || len > sizeof(f) - WLAN_HDR_LEN)
 		return -EINVAL;
 	if (w->state == WLAN_IDLE)
 		return -ENOTCONN;
+	/* Not on a channel being scanned, which may have to stay silent. */
+	ret = wlan_go_home(w);
+	if (ret)
+		return ret;
 	wlan_mgmt_hdr(f, FC0_ACTION, dst, w->mac, w->bssid);
 	memcpy(f + WLAN_HDR_LEN, body, len);
 	return wlan_tx_mgmt(w, f, WLAN_HDR_LEN + len, w->freq);
-}
-
-int wlan_send_mgmt(wlan *w, const uint8_t *frame, size_t len)
-{
-	if (w->state == WLAN_IDLE)
-		return -ENOTCONN;
-	if (len < WLAN_HDR_LEN ||
-	    (frame[0] & FC0_TYPE_MASK) != FC0_TYPE_MGMT)
-		return -EINVAL;
-	return wlan_tx_mgmt(w, frame, len, w->freq);
 }
 
 static int send_data(wlan *w, const uint8_t *eth, size_t len, bool eapol)
@@ -302,8 +313,13 @@ static int send_data(wlan *w, const uint8_t *eth, size_t len, bool eapol)
 
 	if (w->state != WLAN_ASSOCIATED)
 		return -ENOTCONN;
-	if (w->scan.active && w->scan.off_channel)
+	/* A handshake cannot wait for a scan. Other frames should have. */
+	if (eapol)
+		wlan_go_home(w);
+	if (wlan_tx_held(w)) {
+		w->stats.tx_dropped++;
 		return -EAGAIN;
+	}
 	protect = w->ptk.alg == WLAN_KEY_CCMP;
 	if (!eapol && w->privacy && (!protect || !w->authorized))
 		return -EACCES;
@@ -331,7 +347,7 @@ static int send_data(wlan *w, const uint8_t *eth, size_t len, bool eapol)
 	p.station = protect || !eapol;
 	p.assign_seq = !w->ap.wmm;
 	if (eapol) {
-		p.rate = wlan_basic_rate(w->freq);
+		p.rate = basic_rate(w->freq);
 	} else {
 		p.rate = *rc_current(&w->rc);
 		p.ampdu = tid == 0 && w->txba.state == TXBA_ACTIVE;
@@ -363,8 +379,10 @@ int wlan_send_eapol(wlan *w, const uint8_t *dst, const uint8_t *data,
 
 int wlan_send_ethernet(wlan *w, const uint8_t *eth, size_t len)
 {
-	if (len < ETH_HDR_LEN || len > ETH_MAX_LEN)
+	if (len < ETH_HDR_LEN || len > ETH_MAX_LEN) {
+		w->stats.tx_dropped++;
 		return -EINVAL;
+	}
 	/* Only the supplicant speaks EAPOL, and we cannot bridge. */
 	if (get_be16(eth + 12) == ETHERTYPE_EAPOL_ ||
 	    !addr_equal(eth + 6, w->mac))

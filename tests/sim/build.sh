@@ -20,7 +20,7 @@ if [ ! -d "$SRC/.git" ]; then
 fi
 COMMIT="$(git -C "$SIM/hostap" rev-parse HEAD)"
 git -C "$SRC" cat-file -e "$COMMIT^{commit}" 2>/dev/null ||
-	git -C "$SRC" fetch --quiet origin
+	git -C "$SRC" fetch --quiet origin HEAD
 git -C "$SRC" checkout --quiet --force "$COMMIT"
 
 cp "$ROOT/tests/sim/driver_sim.c" "$SRC/src/drivers/"
@@ -30,10 +30,9 @@ cp "$ROOT/tests/sim/driver_sim.c" "$SRC/src/drivers/"
 	echo 'DRV_CFLAGS += -DCONFIG_DRIVER_SIM -I$(MT76_ROOT)/daemon/wlan'
 	echo 'DRV_AP_OBJS += ../src/drivers/driver_sim.o'
 	echo 'DRV_AP_LIBS += $(MT76_ROOT)/build/daemon/wlan/crypto.o'
-	echo 'DRV_AP_LIBS += -framework CoreFoundation'
 	echo 'endif'
 } >> "$SRC/src/drivers/drivers.mak"
-python3 "$ROOT/tests/sim/register_driver.py" "$SRC/src/drivers/drivers.c"
+python3 "$ROOT/scripts/register-driver.py" "$SRC/src/drivers/drivers.c" sim
 # The Linux-only librt is added unconditionally here, and so is a Linux packet
 # socket backend that this driver never uses.
 sed -i '' -e '/^LIBS.* += -lrt$/d' \

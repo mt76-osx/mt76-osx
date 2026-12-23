@@ -20,7 +20,6 @@ static void none_status(struct netif *n, char *buf, size_t len)
 }
 
 static const struct netif_ops none_ops = {
-	.name = "none",
 	.destroy = none_destroy,
 	.fd = none_fd,
 	.read = none_read,

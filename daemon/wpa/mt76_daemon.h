@@ -20,7 +20,6 @@ enum mt76_exit_reason {
 };
 
 void mt76_daemon_set_exit_reason(enum mt76_exit_reason reason);
-void mt76_daemon_hook_logging(void (*sink)(int level, const char *line));
 const char * mt76_default_firmware_dir(void);
 
 /* A descriptor that becomes readable when the system is about to sleep. */

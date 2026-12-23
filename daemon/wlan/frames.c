@@ -1,31 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "frames.h"
+#include "mt_hdrlen.h"
 
 static const uint8_t rfc1042[6] = { 0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00 };
 static const uint8_t bridge_tunnel[6] = { 0xaa, 0xaa, 0x03, 0x00, 0x00, 0xf8 };
 
 size_t frame_hdrlen(const uint8_t *f, size_t len)
 {
-	size_t n = WLAN_HDR_LEN;
+	size_t n = mt_hdrlen(f, len);
 
-	if (len < 2)
-		return 0;
-	if ((f[0] & FC0_TYPE_MASK) == FC0_TYPE_DATA) {
-		if ((f[1] & (FC1_TODS | FC1_FROMDS)) ==
-		    (FC1_TODS | FC1_FROMDS))
-			n += 6;
-		if (f[0] & FC0_DATA_QOS) {
-			n += 2;
-			if (f[1] & FC1_ORDER)
-				n += 4;
-		}
-	} else if ((f[0] & FC0_TYPE_MASK) == FC0_TYPE_MGMT) {
-		if (f[1] & FC1_ORDER)
-			n += 4;
-	} else {
-		return 0;
-	}
-	return n <= len ? n : 0;
+	return n && (f[0] & FC0_TYPE_MASK) != FC0_TYPE_CTRL ? n : 0;
 }
 
 int frame_classify_tid(const uint8_t *eth, size_t len)
@@ -64,7 +48,7 @@ size_t frame_from_eth(const uint8_t *eth, size_t ethlen, const uint8_t *bssid,
 	size_t n = 0, payload;
 	uint16_t type;
 
-	if (ethlen < ETH_HDR_LEN || ethlen > ETH_MAX_LEN + 4)
+	if (ethlen < ETH_HDR_LEN || ethlen > ETH_MAX_LEN)
 		return 0;
 	type = get_be16(eth + 12);
 	if (type < 0x0600)

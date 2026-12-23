@@ -25,6 +25,11 @@
 /* After a refusal or no answer, ask again later, like Linux does. */
 #define TXBA_RETRY_MIN_MS	15000
 #define TXBA_RETRY_MAX_MS	120000
+/* After the access point ends a session that worked. */
+#define TXBA_RESTART_MS		10000
+
+/* Channel changes that fail in a row before the radio counts as broken. */
+#define TUNE_FAILURES_MAX	5
 
 uint64_t wlan_now(const wlan *w)
 {
@@ -54,6 +59,7 @@ wlan *wlan_new(mt_dev *dev, const struct wlan_callbacks *cb, void *ctx)
 	w->cb = *cb;
 	w->ctx = ctx;
 	mt_dev_macaddr(dev, w->mac);
+	w->has_vht = mt_dev_has_vht(dev);
 	return w;
 }
 
@@ -134,13 +140,12 @@ void wlan_parse_ap_ies(struct ap_info *ap, const uint8_t *ies, size_t len)
 	e = ie_find(ies, len, EID_HT_OPERATION, &n);
 	if (e && n >= 22) {
 		ap->has_ht_op = true;
-		ap->ht_primary = e[0];
 		ap->ht_param = e[1];
 		ap->ht_op_mode = get_le16(e + 2) & 0x7;
 	}
 	e = ie_find(ies, len, EID_VHT_CAP, &n);
 	if (e && n >= 12) {
-		ap->vht = true;
+		ap->vht = ap->use_vht;
 		ap->vht_cap = get_le32(e);
 		ap->vht_rx_map = get_le16(e + 4);
 	}
@@ -149,7 +154,6 @@ void wlan_parse_ap_ies(struct ap_info *ap, const uint8_t *ies, size_t len)
 		ap->has_vht_op = true;
 		ap->vht_width = e[0];
 		ap->vht_ccfs0 = e[1];
-		ap->vht_ccfs1 = e[2];
 	}
 	e = ie_find(ies, len, EID_ERP_INFO, &n);
 	if (e && n >= 1)
@@ -240,11 +244,64 @@ void wlan_apply_bss_params(wlan *w)
 			      w->ap.ht ? w->ap.ht_op_mode : 0);
 }
 
-static void radio_home(wlan *w)
+/*
+ * The only way to the tuner, so that tuned_freq always names the channel the
+ * radio is on. It is 0 before the first change and after a failed one.
+ */
+static int tune(wlan *w, int freq, enum mt_width width, int center_freq,
+		bool scanning)
 {
-	if (mt_dev_set_channel(w->dev, w->freq, w->width, w->center_freq,
-			       false))
-		wlan_log(w, "cannot return to %d MHz", w->freq);
+	int ret = mt_dev_set_channel(w->dev, freq, width, center_freq,
+				     scanning);
+
+	if (ret) {
+		w->tuned_freq = 0;
+		w->tune_failures++;
+		wlan_log(w, "cannot tune to %d MHz (error %d)", freq, ret);
+		return ret;
+	}
+	w->tuned_freq = freq;
+	w->tune_failures = 0;
+	return 0;
+}
+
+bool wlan_radio_failed(const wlan *w)
+{
+	return w->tune_failures >= TUNE_FAILURES_MAX;
+}
+
+static int radio_home(wlan *w)
+{
+	return tune(w, w->freq, w->width, w->center_freq, false);
+}
+
+bool wlan_off_channel(const wlan *w)
+{
+	return w->scan.active && w->scan.off_channel;
+}
+
+bool wlan_tx_held(const wlan *w)
+{
+	return w->state == WLAN_ASSOCIATED &&
+	       (wlan_off_channel(w) || w->tuned_freq != w->freq);
+}
+
+/* Pauses a scan on the access point's channel, awake. */
+static void scan_go_home(wlan *w)
+{
+	w->scan.off_channel = false;
+	w->scan.since_home = 0;
+	if (!radio_home(w) && w->state == WLAN_ASSOCIATED)
+		wlan_tx_nullfunc(w, false);
+	/* Only now: coming back takes much longer than the visit. */
+	w->scan.deadline = wlan_now(w) + SCAN_HOME_MS;
+}
+
+int wlan_go_home(wlan *w)
+{
+	if (wlan_off_channel(w))
+		scan_go_home(w);
+	return w->tuned_freq == w->freq ? 0 : -EIO;
 }
 
 /* Connection teardown */
@@ -311,12 +368,9 @@ static void scan_finish(wlan *w, bool aborted)
 	w->scan.active = false;
 	if (!mt_dev_gone(w->dev)) {
 		mt_dev_scan_done(w->dev);
-		if (w->state != WLAN_IDLE) {
-			radio_home(w);
-			if (w->scan.off_channel &&
-			    w->state == WLAN_ASSOCIATED)
-				wlan_tx_nullfunc(w, false);
-		}
+		if (w->state != WLAN_IDLE && !radio_home(w) &&
+		    w->scan.off_channel && w->state == WLAN_ASSOCIATED)
+			wlan_tx_nullfunc(w, false);
 	}
 	w->scan.off_channel = false;
 	w->last_rx_ap = wlan_now(w);
@@ -336,11 +390,7 @@ static void scan_step(wlan *w)
 	/* While connected, go back regularly so traffic keeps flowing. */
 	if (w->state == WLAN_ASSOCIATED && w->scan.off_channel &&
 	    w->scan.since_home >= SCAN_HOME_EVERY) {
-		radio_home(w);
-		w->scan.off_channel = false;
-		w->scan.since_home = 0;
-		wlan_tx_nullfunc(w, false);
-		w->scan.deadline = wlan_now(w) + SCAN_HOME_MS;
+		scan_go_home(w);
 		return;
 	}
 	if (w->state == WLAN_ASSOCIATED && !w->scan.off_channel) {
@@ -351,9 +401,13 @@ static void scan_step(wlan *w)
 	mt_dev_channel_info(w->dev, w->scan.chan[w->scan.pos++], &c);
 	w->scan.off_channel = true;
 	w->scan.since_home++;
-	w->scan.cur_freq = c.freq;
-	if (mt_dev_set_channel(w->dev, c.freq, MT_WIDTH_20, c.freq, true)) {
-		scan_finish(w, true);
+	if (tune(w, c.freq, MT_WIDTH_20, c.freq, true)) {
+		/*
+		 * Go on with the next channel. Reporting the scan as aborted
+		 * would tell the supplicant that somebody cancelled it, and it
+		 * would never start another one.
+		 */
+		w->scan.deadline = wlan_now(w);
 		return;
 	}
 
@@ -478,8 +532,7 @@ int wlan_authenticate(wlan *w, const struct wlan_auth_request *req)
 		w->width = MT_WIDTH_20;
 		w->center_freq = req->freq;
 		memcpy(w->bssid, req->bssid, 6);
-		if (mt_dev_set_channel(w->dev, w->freq, w->width,
-				       w->center_freq, false))
+		if (radio_home(w))
 			return -EIO;
 		mt_dev_set_bssid(w->dev, w->bssid);
 		mt_dev_sta_add(w->dev, w->bssid);
@@ -554,7 +607,7 @@ void wlan_handle_auth(wlan *w, const uint8_t *body, size_t len)
 int wlan_associate(wlan *w, const struct wlan_assoc_request *req)
 {
 	struct wlan_bss *b;
-	struct ap_info ap = { .wmm_set = -1 };
+	struct ap_info ap = { .wmm_set = -1, .use_vht = w->has_vht };
 
 	if (w->state < WLAN_AUTHENTICATED || !addr_equal(w->bssid, req->bssid))
 		return -ENOTCONN;
@@ -645,7 +698,6 @@ void wlan_handle_assoc_resp(wlan *w, const uint8_t *frame, size_t len)
 	memcpy(r.bssid, w->bssid, 6);
 	r.freq = w->freq;
 	r.status = get_le16(body + 2);
-	r.aid = get_le16(body + 4) & 0x3fff;
 	r.resp_ies = body + 6;
 	r.resp_ies_len = len - WLAN_HDR_LEN - 6;
 	r.resp_frame = frame;
@@ -671,7 +723,6 @@ void wlan_handle_assoc_resp(wlan *w, const uint8_t *frame, size_t len)
 	ap.wmm = ap.ht = ap.vht = false;
 	wlan_parse_ap_ies(&ap, r.resp_ies, r.resp_ies_len);
 	w->ap = ap;
-	w->aid = r.aid;
 	choose_width(w);
 	radio_home(w);
 	wlan_apply_bss_params(w);
@@ -692,8 +743,6 @@ void wlan_handle_assoc_resp(wlan *w, const uint8_t *frame, size_t len)
 	w->next_calib = wlan_now(w) + CALIB_INTERVAL_MS;
 	w->next_txstat = wlan_now(w) + TXSTAT_INTERVAL_MS;
 
-	r.wmm = ap.wmm && ap.have_wmm_params;
-	memcpy(r.wmm_ac, ap.ac, sizeof(r.wmm_ac));
 	wlan_log(w, "associated: %d MHz, %d MHz wide%s%s", w->freq,
 		 20 << w->width, ap.vht ? ", VHT" : ap.ht ? ", HT" : "",
 		 ap.wmm ? ", WMM" : "");
@@ -732,7 +781,7 @@ static bool same_key(const struct wlan_key *k, enum wlan_key_alg alg,
 	return k->alg == alg && k->len == len && !memcmp(k->key, key, len);
 }
 
-static void store_key(struct wlan_key *k, enum wlan_key_alg alg,
+static void store_key(wlan *w, struct wlan_key *k, enum wlan_key_alg alg,
 		      const uint8_t *key, size_t len, uint64_t rx_pn)
 {
 	wipe_key(k);
@@ -740,6 +789,11 @@ static void store_key(struct wlan_key *k, enum wlan_key_alg alg,
 	k->len = len;
 	memcpy(k->key, key, len);
 	k->rx_pn = rx_pn;
+	/*
+	 * Frames the adapter decrypted with the previous key may still be
+	 * queued. Their packet numbers mean nothing for this one.
+	 */
+	k->rx_epoch = w->cb.new_rx_epoch(w->ctx);
 }
 
 static int remove_key(wlan *w, bool pairwise, int idx)
@@ -776,7 +830,8 @@ int wlan_set_key(wlan *w, enum wlan_key_alg alg, bool pairwise,
 		if (pairwise || (idx != 4 && idx != 5) || key_len != 16)
 			return -EINVAL;
 		if (!same_key(&w->igtk[idx - 4], alg, key, key_len))
-			store_key(&w->igtk[idx - 4], alg, key, key_len, rx_pn);
+			store_key(w, &w->igtk[idx - 4], alg, key, key_len,
+				  rx_pn);
 		return 0;
 	}
 	if (idx < 0 || idx > 3)
@@ -796,7 +851,13 @@ int wlan_set_key(wlan *w, enum wlan_key_alg alg, bool pairwise,
 				     key_len, 1);
 		if (ret)
 			return ret;
-		store_key(&w->ptk, alg, key, key_len, 0);
+		/*
+		 * So do those waiting to be put in order. They cannot be
+		 * delivered here: the supplicant may be on the stack.
+		 */
+		for (int tid = 0; tid < NUM_TIDS; tid++)
+			reorder_discard(&w->reorder[tid]);
+		store_key(w, &w->ptk, alg, key, key_len, 0);
 		w->ptk_idx = idx;
 		for (int i = 0; i <= NUM_TIDS; i++)
 			w->ptk_rx_pn[i] = rx_pn;
@@ -816,7 +877,7 @@ int wlan_set_key(wlan *w, enum wlan_key_alg alg, bool pairwise,
 			     key, key_len, 1);
 	if (ret)
 		return ret;
-	store_key(&w->gtk[idx], alg, key, key_len, rx_pn);
+	store_key(w, &w->gtk[idx], alg, key, key_len, rx_pn);
 	return 0;
 }
 
@@ -887,7 +948,7 @@ static void poll_beacon_loss(wlan *w, uint64_t now)
 		limit = BEACON_LOSS_MIN_MS;
 
 	if (!w->probing) {
-		if (now - w->last_rx_ap <= limit)
+		if (now <= w->last_rx_ap + limit)
 			return;
 		w->probing = true;
 		w->probe_start = now;
@@ -915,6 +976,16 @@ void wlan_txba_failed(wlan *w)
 	w->txba.retry_ms *= 2;
 	if (w->txba.retry_ms > TXBA_RETRY_MAX_MS)
 		w->txba.retry_ms = TXBA_RETRY_MAX_MS;
+}
+
+void wlan_txba_ended(wlan *w)
+{
+	/* After a refusal, the pause that follows it still holds. */
+	if (w->txba.state != TXBA_ACTIVE && w->txba.state != TXBA_PENDING)
+		return;
+	w->txba.state = TXBA_IDLE;
+	w->txba.tries = 0;
+	w->txba.deadline = wlan_now(w) + TXBA_RESTART_MS;
 }
 
 static void poll_tx_ba(wlan *w, uint64_t now)
@@ -948,9 +1019,16 @@ uint64_t wlan_poll(wlan *w)
 	if (mt_dev_gone(w->dev))
 		return next;
 
-	if (w->scan.active && now >= w->scan.deadline)
+	if (w->scan.active && now >= w->scan.deadline) {
 		scan_step(w);
+		/* That takes a while, and sets times later than the old one. */
+		now = wlan_now(w);
+	}
 	poll_pending(w, now);
+	/* Try again if the radio did not make it back to the access point. */
+	if (w->state != WLAN_IDLE && !wlan_off_channel(w) &&
+	    w->tuned_freq != w->freq)
+		radio_home(w);
 
 	if (w->state == WLAN_ASSOCIATED) {
 		for (int tid = 0; tid < NUM_TIDS; tid++)
@@ -995,10 +1073,8 @@ void wlan_get_status(const wlan *w, struct wlan_status *out)
 {
 	*out = w->stats;
 	out->state = w->state;
-	out->scanning = w->scan.active;
 	if (w->state == WLAN_IDLE)
 		return;
-	out->authorized = w->authorized;
 	memcpy(out->bssid, w->bssid, 6);
 	memcpy(out->ssid, w->ssid, w->ssid_len);
 	out->ssid_len = w->ssid_len;

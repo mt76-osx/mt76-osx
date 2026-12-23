@@ -14,7 +14,6 @@
 #include "net_compat.h"
 
 #define MT_DMA_HDR_LEN		4
-#define MT_RX_RXWI_LEN		32
 #define MT_FCE_INFO_LEN		4
 
 #define MT_VEND_TYPE_EEPROM	BIT(31)
@@ -118,8 +117,6 @@ struct mt76_bus_ops {
 			   int len);
 	int (*wr_rp)(struct mt76_dev *dev, u32 base,
 		     const struct mt76_reg_pair *rp, int len);
-	int (*rd_rp)(struct mt76_dev *dev, u32 base,
-		     struct mt76_reg_pair *rp, int len);
 };
 
 struct mt76_mcu_ops {
@@ -137,15 +134,8 @@ struct mt76_mcu_ops {
 
 struct mt76_wcid {
 	u8 idx;
-	u8 hw_key_idx;
 	u8 sta:1;
-	u8 sw_iv:1;
 	u32 tx_info;
-};
-
-struct mt76_channel_state {
-	u64 cc_busy;
-	u64 cc_tx;
 };
 
 struct mt76_sband {
@@ -177,7 +167,6 @@ struct mt76_phy {
 	u8 macaddr[ETH_ALEN];
 	u16 chainmask;
 	u8 antenna_mask;
-	bool offchannel;
 	struct {
 		bool has_2ghz;
 		bool has_5ghz;
@@ -185,7 +174,6 @@ struct mt76_phy {
 	int txpower_cur;
 	struct mt76_sband sband_2g;
 	struct mt76_sband sband_5g;
-	u32 aggr_stats[32];
 };
 
 struct mt76_mcu {
@@ -220,16 +208,12 @@ struct mt76_dev {
 	const struct mt76_bus_ops *bus;
 	const struct mt76_mcu_ops *mcu_ops;
 	struct mutex mutex;
-	spinlock_t lock;
-	spinlock_t cc_lock;
 
 	struct mt76_hw_cap_blob eeprom;
 	struct mt76_hw_cap_blob otp;
 
 	u32 rev;
 	u32 rxfilter;
-	int beacon_int;
-	u8 beacon_mask;
 
 	struct mt76_mcu mcu;
 	struct mt76_usb usb;
@@ -243,7 +227,6 @@ struct mt76_dev {
 
 /* Register access. As upstream, these take any struct with an mt76 member. */
 #define __mt76_rr(dev, offset)		((dev)->bus->rr((dev), (offset)))
-#define __mt76_wr(dev, offset, val)	((dev)->bus->wr((dev), (offset), (val)))
 
 #define mt76_rr(dev, offset)	((dev)->mt76.bus->rr(&(dev)->mt76, (offset)))
 #define mt76_wr(dev, offset, val) \
@@ -256,8 +239,6 @@ struct mt76_dev {
 	((dev)->mt76.bus->write_copy(&(dev)->mt76, (offset), (data), (len)))
 #define mt76_wr_rp(dev, base, rp, len) \
 	((dev)->mt76.bus->wr_rp(&(dev)->mt76, (base), (rp), (len)))
-#define mt76_rd_rp(dev, base, rp, len) \
-	((dev)->mt76.bus->rd_rp(&(dev)->mt76, (base), (rp), (len)))
 
 #define mt76_get_field(_dev, _reg, _field) \
 	FIELD_GET(_field, mt76_rr(_dev, _reg))
@@ -281,13 +262,11 @@ static inline u16 mt76_rev(struct mt76_dev *dev)
 	return dev->rev & 0xffff;
 }
 
-#define mt76xx_chip(dev)	mt76_chip(&((dev)->mt76))
 #define mt76xx_rev(dev)		mt76_rev(&((dev)->mt76))
 #define MT76XX_REV_E3		0x22
 #define MT76XX_REV_E4		0x33
 
 #define mt76_is_mmio(dev)	((void)(dev), false)
-#define mt76_is_usb(dev)	((void)(dev), true)
 #define mt76_hw(dev)		((dev)->mt76.hw)
 
 #define mt76_mcu_send_msg(dev, cmd, data, len, wait) \

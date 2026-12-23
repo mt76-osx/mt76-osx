@@ -4,7 +4,8 @@
 #   build/mt76wland  the daemon (wpa_supplicant)
 #   build/mt76cli    its control tool (wpa_cli)
 #
-# HOSTAP_REPO may name another clone source, such as a local mirror.
+# HOSTAP_REPO may name another clone source, such as a local mirror, and
+# HOSTAP_TREE an unpacked source tree, for building without network access.
 # The tests set MT76_LIB, MT76_OUT and MT76_EXTRA_CFLAGS to build a variant
 # that runs on a simulated radio.
 set -euo pipefail
@@ -23,6 +24,7 @@ if [ ! -f "$OPENSSL/lib/libcrypto.a" ]; then
 	echo "OpenSSL 3 with static libraries is required: brew install openssl@3" >&2
 	exit 1
 fi
+OPENSSL="$(cd "$OPENSSL" && pwd)"
 if [ ! -f "$LIB" ]; then
 	echo "$LIB is missing: run 'make lib' first" >&2
 	exit 1
@@ -31,15 +33,21 @@ case "$ROOT" in
 *[[:space:]]*) echo "the project path must not contain spaces" >&2; exit 1 ;;
 esac
 
-if [ ! -d "$SRC/.git" ]; then
-	mkdir -p "$OUT"
-	git clone --quiet "$HOSTAP_REPO" "$SRC"
+mkdir -p "$OUT"
+if [ -n "${HOSTAP_TREE:-}" ]; then
+	rm -rf "$SRC"
+	cp -R "$HOSTAP_TREE" "$SRC"
+else
+	if [ ! -d "$SRC/.git" ]; then
+		rm -rf "$SRC"	# left by HOSTAP_TREE
+		git clone --quiet "$HOSTAP_REPO" "$SRC"
+	fi
+	git -C "$SRC" cat-file -e "$HOSTAP_COMMIT^{commit}" 2>/dev/null ||
+		git -C "$SRC" fetch --quiet origin
+	git -C "$SRC" checkout --quiet --force "$HOSTAP_COMMIT"
 fi
-git -C "$SRC" cat-file -e "$HOSTAP_COMMIT^{commit}" 2>/dev/null ||
-	git -C "$SRC" fetch --quiet origin
-git -C "$SRC" checkout --quiet --force "$HOSTAP_COMMIT"
 
-git -C "$SRC" apply "$ROOT/scripts/mt76-survey.patch"
+patch -d "$SRC" -p1 --quiet < "$ROOT/scripts/mt76-survey.patch"
 
 cp "$ROOT/daemon/wpa/driver_mt76.c" "$SRC/src/drivers/"
 cp "$ROOT/daemon/wpa/l2_packet_mt76.c" "$SRC/src/l2_packet/"
@@ -53,29 +61,14 @@ ifdef CONFIG_DRIVER_MT76
 DRV_CFLAGS += -DCONFIG_DRIVER_MT76
 DRV_CFLAGS += -I$(MT76_ROOT)/daemon/usb -I$(MT76_ROOT)/daemon/hw
 DRV_CFLAGS += -I$(MT76_ROOT)/daemon/wlan -I$(MT76_ROOT)/daemon/netif
+DRV_CFLAGS += -I$(MT76_ROOT)/daemon/wpa
 DRV_WPA_OBJS += ../src/drivers/driver_mt76.o
 NEED_SME=y
-DRV_WPA_LIBS += $(MT76_LIB) -lobjc
+DRV_WPA_LIBS += $(MT76_LIB)
 DRV_WPA_LIBS += -framework Foundation -framework IOKit -framework IOUSBHost
-DRV_WPA_LIBS += -framework CoreFoundation
 endif
 EOF
-python3 - "$SRC/src/drivers/drivers.c" <<'EOF'
-import sys
-
-path = sys.argv[1]
-text = open(path).read()
-anchor = "const struct wpa_driver_ops *const wpa_drivers[] =\n{\n"
-if text.count(anchor) != 1:
-    sys.exit("drivers.c: cannot find the driver table")
-decl = ("#ifdef CONFIG_DRIVER_MT76\n"
-        "extern const struct wpa_driver_ops wpa_driver_mt76_ops;\n"
-        "#endif /* CONFIG_DRIVER_MT76 */\n\n")
-entry = ("#ifdef CONFIG_DRIVER_MT76\n"
-         "\t&wpa_driver_mt76_ops,\n"
-         "#endif /* CONFIG_DRIVER_MT76 */\n")
-open(path, "w").write(text.replace(anchor, decl + anchor + entry))
-EOF
+python3 "$ROOT/scripts/register-driver.py" "$SRC/src/drivers/drivers.c" mt76
 
 cat > "$SRC/wpa_supplicant/.config" <<EOF
 CONFIG_DRIVER_MT76=y
@@ -94,7 +87,6 @@ EOF
 
 # A directory holding only the static archives makes the linker choose them.
 mkdir -p "$BUILD/openssl-static"
-ln -sf "$OPENSSL/lib/libssl.a" "$BUILD/openssl-static/libssl.a"
 ln -sf "$OPENSSL/lib/libcrypto.a" "$BUILD/openssl-static/libcrypto.a"
 
 # The same oldest macOS as the rest of the project.
@@ -116,4 +108,6 @@ cp "$SRC/wpa_supplicant/wpa_supplicant" "$OUT/mt76wland.new"
 mv -f "$OUT/mt76wland.new" "$OUT/mt76wland"
 cp "$SRC/wpa_supplicant/wpa_cli" "$OUT/mt76cli.new"
 mv -f "$OUT/mt76cli.new" "$OUT/mt76cli"
+# For scripts/package.sh, which must not pack a build with Homebrew's OpenSSL.
+echo "$OPENSSL" > "$OUT/mt76wland.openssl"
 echo "built $OUT/mt76wland and $OUT/mt76cli"

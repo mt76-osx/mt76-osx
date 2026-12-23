@@ -17,7 +17,6 @@
 #include <unistd.h>
 
 #include "mt76_daemon.h"
-#include "mt_dev.h"
 
 static enum mt76_exit_reason exit_reason;
 
@@ -39,11 +38,6 @@ void mt76_daemon_set_exit_reason(enum mt76_exit_reason reason)
 		registered = true;
 		atexit(apply_exit_reason);
 	}
-}
-
-void mt76_daemon_hook_logging(void (*sink)(int level, const char *line))
-{
-	mt_dev_set_log_sink(sink);
 }
 
 const char * mt76_default_firmware_dir(void)

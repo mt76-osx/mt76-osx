@@ -21,19 +21,25 @@ static mt_dev dev;
 static wlan *w;
 static uint64_t now = 100000;
 static uint16_t ap_seq;
+static uint32_t epoch;
 
 static struct {
 	int scan_done, auth, auth_timeout, assoc, disconnected, unprot, action,
 	    eapol, eth;
 	uint16_t status, reason;
-	bool local;
+	bool local, scan_aborted, drop_on_eapol;
 	uint8_t last_eth[1600];
 	size_t last_eth_len;
 } ev;
 
 static uint64_t cb_now(void *c) { return now; }
 static void cb_log(void *c, const char *l) {}
-static void cb_scan(void *c, bool a) { ev.scan_done++; }
+static uint32_t cb_epoch(void *c) { return ++epoch; }
+static void cb_scan(void *c, bool a)
+{
+	ev.scan_done++;
+	ev.scan_aborted = a;
+}
 static void cb_auth(void *c, const uint8_t *b, uint16_t alg, uint16_t t,
 		    uint16_t status, const uint8_t *ies, size_t n)
 {
@@ -66,6 +72,8 @@ static void cb_action(void *c, const uint8_t *f, size_t n, int s, int freq)
 static void cb_eapol(void *c, const uint8_t *src, const uint8_t *d, size_t n)
 {
 	ev.eapol++;
+	if (ev.drop_on_eapol)
+		wlan_deauthenticate(w, NULL, REASON_LEAVING);
 }
 static void cb_eth(void *c, const uint8_t *f, size_t n)
 {
@@ -77,13 +85,13 @@ static void cb_eth(void *c, const uint8_t *f, size_t n)
 }
 
 static const struct wlan_callbacks callbacks = {
-	cb_now, cb_log, cb_scan, cb_auth, cb_auth_to, cb_assoc, cb_assoc_to,
-	cb_disc, cb_unprot, cb_action, cb_eapol, cb_eth,
+	cb_now, cb_log, cb_epoch, cb_scan, cb_auth, cb_auth_to, cb_assoc,
+	cb_assoc_to, cb_disc, cb_unprot, cb_action, cb_eapol, cb_eth,
 };
 
-/* Hands a frame from the air to the station. */
-static void air_rx(const uint8_t *frame, size_t len,
-		   const struct fake_rx_hdr *meta)
+/* Hands a frame that arrived in this receive epoch to the station. */
+static void air_rx_epoch(const uint8_t *frame, size_t len,
+			 const struct fake_rx_hdr *meta, uint32_t when)
 {
 	struct fake_rx_hdr h = { .signal = -45 };
 	uint8_t *buf = malloc(sizeof(h) + len);
@@ -92,8 +100,14 @@ static void air_rx(const uint8_t *frame, size_t len,
 		h = *meta;
 	memcpy(buf, &h, sizeof(h));
 	memcpy(buf + sizeof(h), frame, len);
-	wlan_rx(w, buf, sizeof(h) + len);
+	wlan_rx(w, buf, sizeof(h) + len, when);
 	free(buf);
+}
+
+static void air_rx(const uint8_t *frame, size_t len,
+		   const struct fake_rx_hdr *meta)
+{
+	air_rx_epoch(frame, len, meta, epoch);
 }
 
 static void run(int ms)
@@ -371,7 +385,9 @@ static void test_data_path(void)
 
 	/* Installing the same keys again must not reach the hardware. */
 	CHECK(!wlan_set_key(w, WLAN_KEY_CCMP, true, AP, 0, NULL, 0, TK, 16));
-	CHECK(dev.pair_installs == 1);
+	CHECK(!wlan_set_key(w, WLAN_KEY_CCMP, false, BCAST, 1, NULL, 0, GTK,
+			    16));
+	CHECK(dev.pair_installs == 1 && dev.group_installs == 1);
 
 	CHECK(!wlan_send_ethernet(w, eth, sizeof(eth)));
 	t = expect_tx(FC0_QOS_DATA);
@@ -524,6 +540,7 @@ static void ap_addba_resp(uint8_t token, uint16_t status)
  */
 static void test_block_ack_retry(void)
 {
+	static const uint8_t delba[6] = { 3, BA_DELBA, 0, 0, 37, 0 };
 	struct wlan_status st, before;
 	uint8_t token = 0;
 	int ms;
@@ -545,7 +562,10 @@ static void test_block_ack_retry(void)
 	/* a refusal doubles the pause */
 	ap_addba_resp(token, 37);
 	wlan_get_status(w, &st);
-	CHECK(st.addba_refused - before.addba_refused == 1 && st.txba_state == 3 /* failed */);
+	CHECK(st.addba_refused - before.addba_refused == 1 &&
+	      st.txba_state == TXBA_FAILED);
+	/* which ending the session that never was does not cut short */
+	ap_action(delba, sizeof(delba));
 	ms = next_addba(40000, &token);
 	CHECK(ms >= 29500 && ms <= 30500);
 
@@ -553,6 +573,13 @@ static void test_block_ack_retry(void)
 	wlan_get_status(w, &st);
 	CHECK(st.tx_ampdu && st.addba_accepted - before.addba_accepted == 1);
 	CHECK(st.state == WLAN_ASSOCIATED);
+
+	/* ending one that worked leads to a new one soon */
+	ap_action(delba, sizeof(delba));
+	wlan_get_status(w, &st);
+	CHECK(!st.tx_ampdu);
+	ms = next_addba(20000, &token);
+	CHECK(ms >= 9500 && ms <= 10500);
 }
 
 /*
@@ -825,6 +852,291 @@ static void test_auth_failures(void)
 	drain_tx();
 }
 
+/* A frame the adapter decrypted, received in this epoch. */
+static void hw_data(int sn, uint64_t pn, uint32_t when)
+{
+	struct fake_rx_hdr h = { .signal = -40, .decrypted = true,
+				 .has_pn = true, .pn = pn };
+	uint8_t f[256];
+	size_t n = ap_data(f, dev.mac, sn, 0, 0x0800, "payload");
+
+	f[1] |= FC1_PROTECTED;
+	air_rx_epoch(f, n, &h, when);
+}
+
+static void start_rx_ba(int ssn)
+{
+	uint8_t req[9] = { 3, 0, 7, 0x02, 0x10, 0, 0, ssn << 4 & 0xff,
+			   ssn >> 4 };
+
+	ap_action(req, sizeof(req));
+}
+
+/* Frames under the old key must not spoil the new key's replay counter. */
+static void test_rekey(void)
+{
+	static const uint8_t TK2[17] = "pairwise-key-002";
+	static const uint8_t GTK2[17] = "group-key-000002";
+	struct fake_rx_hdr h = { .signal = -40, .decrypted = true,
+				 .has_pn = true, .pn = 9000, .key_idx = 1 };
+	uint8_t f[256];
+	uint32_t old;
+	size_t n;
+	int before;
+
+	REQUIRE(connect_station(false));
+	install_keys(false);
+	start_rx_ba(100);
+	before = ev.eth;
+	hw_data(100, 50000, epoch);
+	CHECK(ev.eth == before + 1);
+	hw_data(102, 50002, epoch);	/* waits for 101 */
+	CHECK(ev.eth == before + 1);
+
+	old = epoch;
+	CHECK(!wlan_set_key(w, WLAN_KEY_CCMP, true, AP, 0, NULL, 0, TK2, 16));
+	CHECK(epoch > old);
+	hw_data(101, 50001, old);	/* was still on its way */
+	run(200);
+	CHECK(ev.eth == before + 1);
+	for (int i = 0; i < 100; i++)
+		hw_data(101 + i, 1 + i, epoch);
+	CHECK(ev.eth == before + 101);
+
+	/* a group key replaced at the same index */
+	n = ap_data(f, BCAST, 9, 0, 0x0806, "arp who-has");
+	f[1] |= FC1_PROTECTED;
+	before = ev.eth;
+	old = epoch;
+	CHECK(!wlan_set_key(w, WLAN_KEY_CCMP, false, BCAST, 1, NULL, 0, GTK2,
+			    16));
+	air_rx_epoch(f, n, &h, old);
+	CHECK(ev.eth == before);
+	h.pn = 1;
+	air_rx(f, n, &h);
+	CHECK(ev.eth == before + 1);
+	wlan_deauthenticate(w, AP, REASON_LEAVING);
+	drain_tx();
+}
+
+/* Forged and misplaced frames against the receive reorder buffer. */
+static void test_reorder_abuse(void)
+{
+	uint8_t f[256];
+	size_t n;
+	int before;
+
+	REQUIRE(connect_station(false));
+	install_keys(false);
+	start_rx_ba(100);
+	before = ev.eth;
+	n = ap_data(f, dev.mac, 2100, 0, 0x0800, "forged");
+	air_rx(f, n, NULL);
+	for (int i = 0; i < 50; i++)
+		hw_data(100 + i, 1 + i, epoch);
+	CHECK(ev.eth == before + 50);
+
+	/* Flushing for a new session makes the supplicant hang up. */
+	n = ap_data(f, dev.mac, 152, 0, 0x888e, "eapol");
+	ap_send_ccmp(TK, 0, 60, f, n);
+	ev.drop_on_eapol = true;
+	start_rx_ba(3000);
+	ev.drop_on_eapol = false;
+	CHECK(wlan_get_state(w) == WLAN_IDLE && !dev.rx_ba[0]);
+	REQUIRE(connect_station(false));
+	install_keys(false);
+	before = ev.eth;
+	hw_data(2001, 1, epoch);
+	CHECK(ev.eth == before + 1);
+	wlan_deauthenticate(w, AP, REASON_LEAVING);
+	drain_tx();
+}
+
+/* What is sent while a scan has the radio elsewhere. */
+static void test_tx_during_scan(void)
+{
+	static const uint8_t sa_query[] = { ACTION_SA_QUERY, 0, 1, 2 };
+	struct wlan_scan_request req = { .n_ssids = 1 };
+	struct wlan_status st, before;
+	int held = 0, actions = 0, scans = ev.scan_done;
+	uint8_t eth[64] = {};
+	struct fake_tx *t;
+
+	REQUIRE(connect_station(false));
+	install_keys(false);
+	memcpy(eth, HOST, 6);
+	memcpy(eth + 6, dev.mac, 6);
+	put_be16_(eth + 12, 0x0800);
+	CHECK(!wlan_tx_held(w));
+	CHECK(!wlan_scan(w, &req));
+	wlan_get_status(w, &before);
+	for (int i = 0; i < 600 && ev.scan_done == scans; i++) {
+		run(10);
+		drain_tx();
+		if (wlan_tx_held(w)) {
+			held++;
+			CHECK(wlan_send_ethernet(w, eth, sizeof(eth)) ==
+			      -EAGAIN);
+			if (held % 10)
+				continue;
+			/* These cannot wait, so the radio goes back for them. */
+			CHECK(!wlan_send_action(w, AP, sa_query, 4));
+			t = expect_tx(FC0_ACTION);
+			CHECK(t && t->freq == 5180);
+			CHECK(!wlan_tx_held(w) && dev.width == MT_WIDTH_80);
+			actions++;
+		} else if (ev.scan_done == scans) {
+			CHECK(!wlan_send_ethernet(w, eth, sizeof(eth)));
+			t = expect_tx(FC0_QOS_DATA);
+			CHECK(t && t->freq == 5180);
+		}
+	}
+	wlan_get_status(w, &st);
+	CHECK(held > 10 && actions > 1);
+	CHECK(st.tx_dropped - before.tx_dropped == (uint64_t)held);
+	CHECK(ev.scan_done == scans + 1 && !ev.scan_aborted);
+	CHECK(st.state == WLAN_ASSOCIATED && !wlan_tx_held(w));
+	wlan_deauthenticate(w, AP, REASON_LEAVING);
+	drain_tx();
+}
+
+/*
+ * Going back to the access point's channel takes the real adapter over half a
+ * second. The visit has to begin after that, or it is over before it starts.
+ */
+static void test_home_visits(void)
+{
+	struct wlan_scan_request req = { .n_ssids = 1 };
+	int visits = 0, scans = ev.scan_done;
+	bool away = false;
+	uint64_t since = 0;
+
+	REQUIRE(connect_station(false));
+	install_keys(false);
+	dev.clock = &now;
+	dev.tune_ms = 570;
+	CHECK(!wlan_scan(w, &req));
+	for (int i = 0; i < 6000 && ev.scan_done == scans; i++) {
+		run(5);
+		drain_tx();
+		if (away && !wlan_tx_held(w)) {
+			since = now;
+			visits++;
+		} else if (!away && wlan_tx_held(w) && visits) {
+			CHECK(now - since >= 70);
+		}
+		away = wlan_tx_held(w);
+	}
+	CHECK(visits > 3 && ev.scan_done == scans + 1);
+	dev.clock = NULL;
+	wlan_deauthenticate(w, AP, REASON_LEAVING);
+	drain_tx();
+}
+
+/* The radio refuses to change channel, once and then for good. */
+static void test_tune_failures(void)
+{
+	struct wlan_scan_request req = { .n_ssids = 1 };
+	int scans = ev.scan_done;
+
+	/* A scan goes on, and does not look cancelled. */
+	CHECK(!wlan_scan(w, &req));
+	dev.fail_tunes = 1;
+	run(3000);
+	CHECK(ev.scan_done == scans + 1 && !ev.scan_aborted);
+	CHECK(!wlan_radio_failed(w));
+	CHECK(!wlan_scan(w, &req));
+	wlan_scan_abort(w);
+	CHECK(ev.scan_aborted);
+
+	/* A failed return to the network is tried again. */
+	REQUIRE(connect_station(false));
+	install_keys(false);
+	CHECK(!wlan_scan(w, &req));
+	run(20);
+	CHECK(dev.freq != 5180);
+	dev.fail_tunes = 2;
+	wlan_scan_abort(w);
+	CHECK(wlan_tx_held(w));
+	run(300);
+	CHECK(dev.freq == 5180 && !wlan_tx_held(w) && !wlan_radio_failed(w));
+	wlan_deauthenticate(w, AP, REASON_LEAVING);
+
+	CHECK(!wlan_scan(w, &req));
+	dev.fail_tunes = 100;
+	run(200);
+	CHECK(wlan_radio_failed(w));
+	dev.fail_tunes = 0;
+	CHECK(!wlan_scan(w, &req));
+	run(3000);
+	CHECK(!wlan_radio_failed(w));
+	drain_tx();
+}
+
+/* Beacons are filed under the channel the radio is really on. */
+static void test_tuned_channel(void)
+{
+	static const int only[] = { 5745, 0 };
+	static const uint8_t other[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01 };
+	struct wlan_scan_request req = { .n_ssids = 1, .freqs = only };
+	const struct wlan_bss *b = NULL;
+	uint8_t f[128], htop[22] = { 149 }, bad[1] = { 255 };
+	size_t n;
+
+	REQUIRE(connect_station(false));
+	wlan_deauthenticate(w, AP, REASON_LEAVING);
+	CHECK(!wlan_scan(w, &req));
+	run(500);
+
+	n = mgmt(f, FC0_BEACON, BCAST);
+	memcpy(f + 10, other, 6);
+	memcpy(f + 16, other, 6);
+	memset(f + n, 0, 12);
+	n = ie(f, n + 12, EID_SSID, "other", 5);
+	air_rx(f, ie(f, n, EID_HT_OPERATION, htop, sizeof(htop)), NULL);
+	for (size_t i = 0; i < wlan_bss_count(w); i++)
+		if (addr_equal(wlan_bss_get(w, i)->bssid, other))
+			b = wlan_bss_get(w, i);
+	REQUIRE(b);
+	CHECK(b->freq == 5745 && b->beacon_rx_freq == 5745 &&
+	      b->beacon_channel == 149);
+
+	/* A channel nobody has, in an element that is too short. */
+	air_rx(f, ie(f, n, EID_HT_OPERATION, bad, 1), NULL);
+	CHECK(b->freq == 5745 && b->beacon_channel == 0);
+	drain_tx();
+}
+
+/* A revision of the chip without VHT must not claim it. */
+static void test_no_vht(void)
+{
+	struct wlan_scan_request req = { .n_ssids = 1 };
+	struct wlan_status st;
+	mt_dev plain;
+	struct fake_tx *t;
+	uint8_t len;
+	int probes = 0;
+	wlan *w2;
+
+	fake_dev_init(&plain);
+	plain.no_vht = true;
+	w2 = wlan_new(&plain, &callbacks, NULL);
+	CHECK(!wlan_scan(w2, &req));
+	for (int i = 0; i < 200; i++) {
+		now += 10;
+		wlan_poll(w2);
+	}
+	while ((t = fake_dev_pop(&plain))) {
+		probes++;
+		CHECK(ie_find(t->frame + 24, t->len - 24, EID_HT_CAP, &len));
+		CHECK(!ie_find(t->frame + 24, t->len - 24, EID_VHT_CAP, &len));
+	}
+	CHECK(probes == 8);
+	wlan_get_status(w2, &st);
+	CHECK(st.tx_probe_requests == 8);
+	wlan_free(w2);
+}
+
 /* Random and mutated frames in every connection state. */
 static void test_fuzz(void)
 {
@@ -907,6 +1219,13 @@ int main(void)
 	test_mfp();
 	test_timeouts();
 	test_auth_failures();
+	test_rekey();
+	test_reorder_abuse();
+	test_tx_during_scan();
+	test_home_visits();
+	test_tune_failures();
+	test_tuned_channel();
+	test_no_vht();
 	test_fuzz();
 
 	wlan_free(w);

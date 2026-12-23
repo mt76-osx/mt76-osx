@@ -7,20 +7,13 @@
 #define MT76_OSX_LINUX_COMPAT_H
 
 #include <errno.h>
-#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 #include <time.h>
-#include <pthread.h>
-
-/* A Mach macro that collides with enum dma_msg_port in mt76x02_dma.h. */
-#include <mach/host_special_ports.h>
-#undef HOST_PORT
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -28,13 +21,9 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int8_t s8;
 typedef int16_t s16;
-typedef int32_t s32;
 typedef int64_t s64;
 typedef uint16_t __le16;
 typedef uint32_t __le32;
-typedef uint64_t __le64;
-typedef uint16_t __be16;
-typedef uint32_t __be32;
 typedef s64 ktime_t;
 typedef int irqreturn_t;
 typedef int gfp_t;
@@ -45,15 +34,8 @@ typedef int gfp_t;
 #ifndef __aligned
 #define __aligned(x) __attribute__((aligned(x)))
 #endif
-#define __must_check
-#define __maybe_unused __attribute__((unused))
-#define __force
-#define __iomem
-#define __rcu
-#define fallthrough __attribute__((fallthrough))
 
 #define BIT(n) (1UL << (n))
-#define BIT_ULL(n) (1ULL << (n))
 #define GENMASK(h, l) \
 	((u32)(((~0UL) << (l)) & (~0UL >> (sizeof(unsigned long) * 8 - 1 - (h)))))
 #define __bf_shf(x) (__builtin_ffsll(x) - 1)
@@ -77,8 +59,6 @@ typedef int gfp_t;
 #define min(a, b) ({ __typeof__(a) _a = (a); __typeof__(b) _b = (b); _a < _b ? _a : _b; })
 #define max(a, b) ({ __typeof__(a) _a = (a); __typeof__(b) _b = (b); _a > _b ? _a : _b; })
 #define min_t(type, a, b) min((type)(a), (type)(b))
-#define max_t(type, a, b) max((type)(a), (type)(b))
-#define clamp_t(type, v, lo, hi) min_t(type, max_t(type, v, lo), hi)
 
 /* macOS on arm64 and x86 is little endian. */
 #define cpu_to_le16(x) ((__le16)(x))
@@ -118,8 +98,6 @@ static inline void put_unaligned_le32(u32 v, void *p)
 #define HZ 1000
 unsigned long mt_jiffies(void);
 #define jiffies mt_jiffies()
-#define time_is_after_jiffies(t) ((long)((t) - jiffies) > 0)
-#define msecs_to_jiffies(ms) (ms)
 
 static inline void mt_nsleep(u64 ns)
 {
@@ -133,10 +111,6 @@ static inline void mt_nsleep(u64 ns)
 #define mdelay(ms) mt_nsleep((u64)(ms) * 1000000)
 #define msleep(ms) mdelay(ms)
 #define usleep_range(lo, hi) mt_nsleep((u64)(lo) * 1000)
-
-ktime_t ktime_get_boottime(void);
-#define ktime_sub(a, b) ((a) - (b))
-#define ktime_to_us(a) ((a) / 1000)
 
 /* Bit operations on a word array. Only the event loop thread uses them. */
 #define BITS_PER_LONG_MT (sizeof(unsigned long) * 8)
@@ -161,19 +135,14 @@ static inline bool test_bit(int nr, const unsigned long *addr)
  */
 struct mutex { int unused; };
 typedef struct { int unused; } spinlock_t;
-#define mutex_init(m) ((void)(m))
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
-#define spin_lock_bh(l) ((void)(l))
-#define spin_unlock_bh(l) ((void)(l))
 
 struct list_head { struct list_head *next, *prev; };
 struct work_struct { int unused; };
 struct tasklet_struct { int unused; };
 struct delayed_work { struct work_struct work; };
 struct hrtimer { int unused; };
-struct napi_struct { int unused; };
-typedef struct { int unused; } wait_queue_head_t;
 #define INIT_DELAYED_WORK(w, fn) ((void)(w), (void)(fn))
 #define cancel_delayed_work_sync(w) ((void)(w))
 
@@ -195,14 +164,11 @@ void mt_log(enum mt_log_level level, const char *fmt, ...)
 #define dev_warn(d, ...) ((void)(d), mt_log(MT_LOG_WARN, __VA_ARGS__))
 #define dev_info(d, ...) ((void)(d), mt_log(MT_LOG_INFO, __VA_ARGS__))
 #define dev_dbg(d, ...) ((void)(d), mt_log(MT_LOG_DEBUG, __VA_ARGS__))
-#define dev_err_ratelimited dev_err
 #define WARN_ON(c) ({ bool _w = !!(c); if (_w) mt_log(MT_LOG_WARN, "WARN_ON %s:%d\n", __FILE__, __LINE__); _w; })
 #define WARN_ON_ONCE(c) WARN_ON(c)
 
 #define GFP_KERNEL 0
-#define GFP_ATOMIC 1
 #define kmalloc(n, f) malloc(n)
-#define kzalloc(n, f) calloc(1, n)
 #define kfree(p) free(p)
 /* Device-managed allocations live as long as the daemon does. */
 #define devm_kmalloc(d, n, f) ((void)(d), malloc(n))
@@ -212,8 +178,6 @@ void mt_log(enum mt_log_level level, const char *fmt, ...)
 #define MODULE_LICENSE(x)
 #define MODULE_AUTHOR(x)
 #define MODULE_DESCRIPTION(x)
-#define MODULE_FIRMWARE(x)
-#define MODULE_DEVICE_TABLE(a, b)
 
 /* Firmware files are read from the daemon's firmware directory. */
 struct firmware {

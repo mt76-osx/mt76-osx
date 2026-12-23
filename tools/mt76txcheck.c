@@ -21,7 +21,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "mt_bus.h"
+#include "ieee80211.h"
 #include "mt_dev.h"
 #include "mt_usb.h"
 
@@ -61,15 +61,6 @@ static void on_rx(void *ctx, const uint8_t *data, size_t len)
 		}
 	}
 	pthread_mutex_unlock(&st.lock);
-}
-
-static const uint8_t *find_ie(uint8_t id, size_t min_len)
-{
-	for (size_t i = 0; i + 2 <= st.ies_len; i += 2 + st.ies[i + 1])
-		if (st.ies[i] == id && i + 2 + st.ies[i + 1] <= st.ies_len &&
-		    st.ies[i + 1] >= min_len)
-			return st.ies + i + 2;
-	return NULL;
 }
 
 struct tally {
@@ -219,6 +210,7 @@ int main(int argc, char **argv)
 	int freq = 0, count = 20, opt, have_bssid = 0;
 	int width40_centre = 0, width80_centre = 0, max_width = MT_WIDTH_20;
 	const uint8_t *ht, *vht;
+	uint8_t ie_len;
 	uint8_t frame[128];
 	size_t len;
 	mt_usb *usb;
@@ -274,13 +266,18 @@ int main(int argc, char **argv)
 	}
 
 	pthread_mutex_lock(&st.lock);
-	ht = find_ie(61, 2);
-	if (ht && ((ht[1] & 3) == 1 || (ht[1] & 3) == 3)) {
+	/* The same conditions as choose_width() in daemon/wlan/wlan.c. */
+	ht = ie_find(st.ies, st.ies_len, EID_HT_OPERATION, &ie_len);
+	if (ht && ie_len < 22)
+		ht = NULL;
+	if (ht && (ht[1] & 0x04) && ((ht[1] & 3) == 1 || (ht[1] & 3) == 3)) {
 		width40_centre = freq + ((ht[1] & 3) == 1 ? 10 : -10);
 		max_width = MT_WIDTH_40;
 	}
-	vht = find_ie(192, 3);
-	if (width40_centre && vht && vht[0] == 1 && freq > 3000) {
+	vht = ie_find(st.ies, st.ies_len, EID_VHT_OPERATION, &ie_len);
+	if (vht && ie_len < 3)
+		vht = NULL;
+	if (width40_centre && vht && vht[0] && freq > 3000) {
 		width80_centre = 5000 + 5 * vht[1];
 		max_width = MT_WIDTH_80;
 	}

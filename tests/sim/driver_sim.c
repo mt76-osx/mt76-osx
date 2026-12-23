@@ -34,8 +34,7 @@ struct sim_ap {
 	size_t beacon_len;
 	u16 seq;
 
-	u8 sta[ETH_ALEN];
-	bool sta_added, sta_mfp, leased;
+	bool sta_mfp, leased;
 	bool have_ptk;
 	u8 ptk[16];
 	u64 ptk_tx_pn, ptk_rx_pn;
@@ -48,11 +47,9 @@ struct sim_ap {
 	bool have_igtk;
 	u64 igtk_pn;
 
-	unsigned long up_protected, gtk_replies;
+	unsigned long up_protected;
 	int gtk_replies_by_idx[4];
 };
-
-static struct sim_ap *the_ap;
 
 static void air_send(struct sim_ap *ap, const u8 *frame, size_t len)
 {
@@ -167,7 +164,6 @@ static void router_arp(struct sim_ap *ap, const u8 *p, size_t len)
 		return;
 	if (WPA_GET_BE16(p + 6) == 2) {
 		if (WPA_GET_BE32(p + 14) == LEASE_IP) {
-			ap->gtk_replies++;
 			if (ap->gtk_replies_by_idx[ap->gtk_idx]++ == 0)
 				printf("sim-ap: station answered a broadcast under GTK %d\n",
 				       ap->gtk_idx);
@@ -473,7 +469,6 @@ static void * sim_hapd_init(struct hostapd_data *hapd,
 	eloop_register_read_sock(ap->sock, air_receive, ap, NULL);
 	eloop_register_timeout(0, 100000, beacon_timer, ap, NULL);
 	eloop_register_timeout(0, 500000, gtk_probe_timer, ap, NULL);
-	the_ap = ap;
 	return ap;
 }
 
@@ -488,7 +483,6 @@ static void sim_hapd_deinit(void *priv)
 	close(ap->sock);
 	os_free(ap->beacon);
 	os_free(ap);
-	the_ap = NULL;
 }
 
 static int sim_set_ap(void *priv, struct wpa_driver_ap_params *params)
@@ -590,8 +584,6 @@ static int sim_sta_add(void *priv, struct hostapd_sta_add_params *params)
 {
 	struct sim_ap *ap = priv;
 
-	os_memcpy(ap->sta, params->addr, ETH_ALEN);
-	ap->sta_added = true;
 	ap->sta_mfp = !!(params->flags & WPA_STA_MFP);
 	return 0;
 }
@@ -610,7 +602,6 @@ static int sim_sta_remove(void *priv, const u8 *addr)
 {
 	struct sim_ap *ap = priv;
 
-	ap->sta_added = false;
 	ap->have_ptk = false;
 	ap->leased = false;
 	return 0;

@@ -6,7 +6,7 @@
 #include "ieee80211.h"
 
 #define ETH_HDR_LEN	14
-#define ETH_MAX_LEN	1514
+#define ETH_MAX_LEN	1518	/* with a VLAN tag; NETIF_FRAME_MAX */
 
 /* Header length of a data or management frame, or 0 if it does not fit. */
 size_t frame_hdrlen(const uint8_t *f, size_t len);

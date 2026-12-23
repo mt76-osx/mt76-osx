@@ -95,9 +95,9 @@ static void ccm_ctr(struct aes *a, const uint8_t nonce[13], uint8_t *data,
 	}
 }
 
-void aes_ccm_encrypt(const uint8_t key[16], const uint8_t nonce[13],
-		     const uint8_t *aad, size_t aad_len, uint8_t *data,
-		     size_t len, uint8_t tag[8])
+static void aes_ccm_encrypt(const uint8_t key[16], const uint8_t nonce[13],
+			    const uint8_t *aad, size_t aad_len, uint8_t *data,
+			    size_t len, uint8_t tag[8])
 {
 	struct aes a;
 	uint8_t mac[16];
@@ -110,9 +110,9 @@ void aes_ccm_encrypt(const uint8_t key[16], const uint8_t nonce[13],
 	aes_done(&a);
 }
 
-bool aes_ccm_decrypt(const uint8_t key[16], const uint8_t nonce[13],
-		     const uint8_t *aad, size_t aad_len, uint8_t *data,
-		     size_t len, const uint8_t tag[8])
+static bool aes_ccm_decrypt(const uint8_t key[16], const uint8_t nonce[13],
+			    const uint8_t *aad, size_t aad_len, uint8_t *data,
+			    size_t len, const uint8_t tag[8])
 {
 	struct aes a;
 	uint8_t mac[16], want[8], diff = 0;
@@ -175,7 +175,7 @@ void aes_cmac(const uint8_t key[16], const uint8_t *msg, size_t len,
 }
 
 /* Builds the CCM nonce and additional data of IEEE 802.11 12.5.3.3. */
-static size_t ccmp_aad(const uint8_t *frame, size_t hdrlen, uint64_t pn,
+static size_t ccmp_aad(const uint8_t *frame, uint64_t pn,
 		       uint8_t nonce[13], uint8_t aad[32])
 {
 	bool data = (frame[0] & FC0_TYPE_MASK) == FC0_TYPE_DATA;
@@ -216,7 +216,7 @@ static size_t ccmp_aad(const uint8_t *frame, size_t hdrlen, uint64_t pn,
 	return n;
 }
 
-uint64_t ccmp_hdr_pn(const uint8_t *h)
+static uint64_t ccmp_hdr_pn(const uint8_t *h)
 {
 	return (uint64_t)h[0] | (uint64_t)h[1] << 8 | (uint64_t)h[4] << 16 |
 	       (uint64_t)h[5] << 24 | (uint64_t)h[6] << 32 |
@@ -249,7 +249,7 @@ size_t ccmp_protect(const uint8_t key[16], uint64_t pn, int key_idx,
 
 	body = h + CCMP_HDR_LEN;
 	memcpy(body, frame + hdrlen, body_len);
-	aad_len = ccmp_aad(out, hdrlen, pn, nonce, aad);
+	aad_len = ccmp_aad(out, pn, nonce, aad);
 	aes_ccm_encrypt(key, nonce, aad, aad_len, body, body_len,
 			body + body_len);
 	return len + CCMP_HDR_LEN + CCMP_MIC_LEN;
@@ -270,7 +270,7 @@ size_t ccmp_unprotect(const uint8_t key[16], uint8_t *frame, size_t len,
 	pn = ccmp_hdr_pn(frame + hdrlen);
 	body = frame + hdrlen + CCMP_HDR_LEN;
 	body_len = len - hdrlen - CCMP_HDR_LEN - CCMP_MIC_LEN;
-	aad_len = ccmp_aad(frame, hdrlen, pn, nonce, aad);
+	aad_len = ccmp_aad(frame, pn, nonce, aad);
 	if (!aes_ccm_decrypt(key, nonce, aad, aad_len, body, body_len,
 			     body + body_len))
 		return 0;

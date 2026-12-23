@@ -125,14 +125,18 @@ const struct mt_rate *rc_current(const struct rc *rc)
 void rc_status(struct rc *rc, const struct mt_tx_status *st)
 {
 	const struct mt_rate *cur = rc_current(rc);
-	uint32_t used = rc_rate_kbps(&st->rate);
 	bool same = st->rate.phy == cur->phy && st->rate.mcs == cur->mcs &&
 		    st->rate.nss == cur->nss;
 
 	if (!st->ack_required)
 		return;
-	/* Faster than the current rate: a frame queued before a step down. */
-	if (!same && used > rc->kbps[rc->cur])
+	/*
+	 * A frame that was in the queue when the rate changed says nothing
+	 * about the current one. Counted as failures, such frames would end
+	 * every probe while the queue is full, and a rate that once went down
+	 * would never come up again.
+	 */
+	if (st->queued != mt_rate_index(cur))
 		return;
 	rc->attempts += 1 + st->retries;
 	/* A slower final rate means the hardware gave up on this one. */

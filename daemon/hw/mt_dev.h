@@ -13,17 +13,17 @@
 struct mt_usb;
 typedef struct mt_dev mt_dev;
 
-enum mt_band { MT_BAND_2G, MT_BAND_5G };
 enum mt_width { MT_WIDTH_20, MT_WIDTH_40, MT_WIDTH_80 };
 
 struct mt_chan_info {
-	enum mt_band band;
 	uint8_t number;
 	uint16_t freq;
 	bool radar;		/* DFS channel: never transmit while scanning */
 	bool no_ir;		/* do not initiate radiation: passive scan only */
-	int max_power_dbm;
 };
+
+/* Conservative regulatory ceiling applied on every channel. */
+#define MT_MAX_TX_POWER_DBM	20
 
 /* Access categories, numbered as the 802.11 ACI (also the hardware queue). */
 enum mt_ac { MT_AC_BE, MT_AC_BK, MT_AC_VI, MT_AC_VO };
@@ -58,16 +58,21 @@ struct mt_tx_status {
 	uint8_t wcid;
 	bool success;
 	bool ack_required;
-	bool aggregated;
 	uint8_t retries;
 	struct mt_rate rate;	/* the rate of the final attempt */
+	uint8_t queued;		/* mt_rate_index() of the rate asked for */
 };
+
+/* What tells rates of one kind and width apart, as the hardware counts them. */
+static inline uint8_t mt_rate_index(const struct mt_rate *r)
+{
+	return r->phy == MT_PHY_VHT ? (r->nss - 1) << 4 | r->mcs : r->mcs;
+}
 
 struct mt_rx_info {
 	uint8_t *frame;		/* 802.11 header onwards, padding removed */
 	size_t len;
 	int8_t signal;		/* dBm, best chain */
-	uint8_t wcid;
 	bool decrypted;		/* hardware decrypted and verified it */
 	bool has_pn;		/* pn is valid (IV was stripped) */
 	uint64_t pn;
@@ -95,7 +100,8 @@ int mt_dev_open(mt_dev **out, struct mt_usb *usb, const char *firmware_dir,
 void mt_dev_close(mt_dev *d);
 bool mt_dev_gone(const mt_dev *d);
 void mt_dev_macaddr(const mt_dev *d, uint8_t out[6]);
-void mt_dev_set_macaddr(mt_dev *d, const uint8_t addr[6]);
+/* Some revisions of the chip cannot do VHT. */
+bool mt_dev_has_vht(const mt_dev *d);
 uint32_t mt_dev_asic_rev(const mt_dev *d);
 const char *mt_dev_fw_version(const mt_dev *d);
 
@@ -104,7 +110,6 @@ void mt_dev_channel_info(const mt_dev *d, int i, struct mt_chan_info *out);
 int mt_dev_find_channel(const mt_dev *d, int freq);
 
 int mt_dev_start(mt_dev *d);
-void mt_dev_stop(mt_dev *d);
 /* center_freq1 is the centre of the whole 20/40/80 MHz block. */
 int mt_dev_set_channel(mt_dev *d, int freq, enum mt_width width,
 		       int center_freq1, bool scanning);
@@ -113,7 +118,6 @@ void mt_dev_scan_done(mt_dev *d);
 void mt_dev_calibrate(mt_dev *d, int avg_rssi);
 /* MAC hang detection; call a few times a second. */
 void mt_dev_mac_check(mt_dev *d);
-void mt_dev_set_monitor(mt_dev *d, bool on);
 
 void mt_dev_set_bssid(mt_dev *d, const uint8_t *bssid);
 void mt_dev_set_bss_params(mt_dev *d, bool short_slot, bool short_preamble,
@@ -124,6 +128,10 @@ void mt_dev_sta_add(mt_dev *d, const uint8_t addr[6]);
 void mt_dev_sta_remove(mt_dev *d);
 void mt_dev_set_rx_ba(mt_dev *d, int tid, bool on);
 
+/*
+ * Once this returns, frames decrypted with the key it replaced have been
+ * delivered to rx_cb.
+ */
 int mt_dev_set_key(mt_dev *d, bool pairwise, int key_idx, enum mt_cipher cipher,
 		   const uint8_t *key, size_t key_len, uint64_t tx_pn);
 void mt_dev_del_key(mt_dev *d, bool pairwise, int key_idx);

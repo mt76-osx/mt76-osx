@@ -59,6 +59,28 @@ static struct wlan_bss *bss_alloc(struct bss_table *t)
 	return old;
 }
 
+/*
+ * The channel the frame says it was sent on, or 0. A radio also hears its
+ * neighbours' channels, so this beats the one it was tuned to.
+ */
+static uint8_t advertised_channel(const uint8_t *ies, size_t len, bool is_5g)
+{
+	const uint8_t *e;
+	uint8_t n, c;
+
+	e = ie_find(ies, len, EID_DS_PARAMS, &n);
+	if (!e || n != 1) {
+		e = ie_find(ies, len, EID_HT_OPERATION, &n);
+		if (!e || n < 22)
+			return 0;
+	}
+	c = e[0];
+	if (!is_5g)
+		return c >= 1 && c <= 13 ? c : 0;
+	return (c >= 36 && c <= 144 && c % 4 == 0) ||
+	       (c >= 149 && c <= 177 && c % 4 == 1) ? c : 0;
+}
+
 struct wlan_bss *bss_update(struct bss_table *t, const uint8_t *frame,
 			    size_t len, int rx_freq, int signal,
 			    uint64_t now_ms)
@@ -66,10 +88,10 @@ struct wlan_bss *bss_update(struct bss_table *t, const uint8_t *frame,
 	const uint8_t *bssid, *ies, *e;
 	struct wlan_bss *b = NULL;
 	size_t ies_len, ssid_len = 0;
-	uint8_t elen;
 	const uint8_t *ssid = NULL;
 	bool probe_resp, hidden;
-	int freq = rx_freq;
+	bool is_5g = rx_freq > 3000;
+	uint8_t elen, channel;
 
 	if (len < WLAN_HDR_LEN + 12 ||
 	    (frame[0] != FC0_BEACON && frame[0] != FC0_PROBE_RESP))
@@ -102,17 +124,7 @@ struct wlan_bss *bss_update(struct bss_table *t, const uint8_t *frame,
 		if (ssid[i])
 			hidden = false;
 
-	/* The channel in the frame beats the one the radio was tuned to. */
-	e = ie_find(ies, ies_len, EID_DS_PARAMS, &elen);
-	if (e && elen == 1) {
-		if (rx_freq < 3000 && e[0] >= 1 && e[0] <= 13)
-			freq = 2407 + 5 * e[0];
-		else if (rx_freq > 5000 && e[0] >= 36 && e[0] <= 177)
-			freq = 5000 + 5 * e[0];
-	} else if ((e = ie_find(ies, ies_len, EID_HT_OPERATION, &elen)) &&
-		   elen >= 22 && rx_freq > 5000 && e[0] >= 36 && e[0] <= 177) {
-		freq = 5000 + 5 * e[0];
-	}
+	channel = advertised_channel(ies, ies_len, is_5g);
 
 	/*
 	 * One BSSID has one entry, except that a hidden-SSID beacon must not
@@ -131,7 +143,7 @@ struct wlan_bss *bss_update(struct bss_table *t, const uint8_t *frame,
 	else
 		b->signal = (b->signal * 3 + signal) / 4;
 	b->last_seen_ms = now_ms;
-	b->freq = freq;
+	b->freq = channel ? channel_freq(is_5g, channel) : rx_freq;
 	b->tsf = (uint64_t)get_le32(frame + WLAN_HDR_LEN) |
 		 (uint64_t)get_le32(frame + WLAN_HDR_LEN + 4) << 32;
 	b->beacon_int = get_le16(frame + WLAN_HDR_LEN + 8);
@@ -150,10 +162,7 @@ struct wlan_bss *bss_update(struct bss_table *t, const uint8_t *frame,
 			b->beacon_seen_ms = now_ms;
 			b->beacon_rx_freq = rx_freq;
 			b->beacon_signal = signal;
-			e = ie_find(ies, ies_len, EID_DS_PARAMS, &elen);
-			if (!e || elen != 1)
-				e = ie_find(ies, ies_len, EID_HT_OPERATION, &elen);
-			b->beacon_channel = e && elen ? e[0] : 0;
+			b->beacon_channel = channel;
 		}
 		if (!b->have_probe_resp)
 			set_ies(&b->ies, &b->ies_len, ies, ies_len);

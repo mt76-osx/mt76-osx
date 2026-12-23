@@ -302,7 +302,9 @@ static void test_rate(void)
 	for (int i = 0; i < 200; i++) {
 		struct mt_tx_status st = { .success = true,
 					   .ack_required = true,
-					   .rate = *rc_current(&rc) };
+					   .rate = *rc_current(&rc),
+					   .queued = mt_rate_index(
+						   rc_current(&rc)) };
 
 		now += 20;
 		rc_status(&rc, &st);
@@ -314,7 +316,9 @@ static void test_rate(void)
 	for (int i = 0; i < 600; i++) {
 		struct mt_tx_status st = { .success = false,
 					   .ack_required = true, .retries = 7,
-					   .rate = *rc_current(&rc) };
+					   .rate = *rc_current(&rc),
+					   .queued = mt_rate_index(
+						   rc_current(&rc)) };
 
 		now += 20;
 		rc_status(&rc, &st);
@@ -333,6 +337,60 @@ static void test_rate(void)
 	c.cck_only = true;
 	rc_init(&rc, &c, -60, now);
 	CHECK(rc.n == 4 && rc.rate[0].phy == MT_PHY_CCK);
+}
+
+/*
+ * Sends for a while through a queue, whose frames keep the rate they were given
+ * when they entered it. Rates above best fail, and the hardware falls back.
+ */
+static void send_queued(struct rc *rc, int queue, int best, uint64_t *now)
+{
+	static int q[256];
+
+	for (int i = 0; i < queue; i++)
+		q[i] = rc->cur;
+	for (int n = 0; n < 3000; n++) {
+		int asked, used;
+		struct mt_tx_status st = { .success = true,
+					   .ack_required = true };
+
+		q[(n + queue) % 256] = rc->cur;
+		asked = q[n % 256];
+		used = asked > best ? best : asked;
+		st.rate = rc->rate[used];
+		st.queued = mt_rate_index(&rc->rate[asked]);
+		st.retries = 2 * (asked - used);
+		rc_status(rc, &st);
+		if (n % 16 == 15) {
+			*now += 100;
+			rc_update(rc, *now);
+		}
+	}
+}
+
+static void test_rate_queue(void)
+{
+	struct rc_caps c = {
+		.ht = true, .vht = true, .nss = 2, .width = MT_WIDTH_80,
+		.sgi = true, .vht_max_mcs = { 9, 9 },
+	};
+	uint64_t now = 0;
+	struct rc rc;
+
+	rc_init(&rc, &c, -50, now);
+	for (int queue = 0; queue <= 128; queue += 32) {
+		/* Up from the bottom on a good link, however full the queue. */
+		rc.cur = 0;
+		rc.fallback = -1;
+		send_queued(&rc, queue, rc.n - 1, &now);
+		CHECK(rc.cur == rc.n - 1);
+		/* The link gets worse: down to what works, and no further. */
+		send_queued(&rc, queue, 5, &now);
+		CHECK(rc.cur >= 4 && rc.cur <= 6);
+		/* And up again. */
+		send_queued(&rc, queue, rc.n - 1, &now);
+		CHECK(rc.cur == rc.n - 1);
+	}
 }
 
 static size_t beacon(uint8_t *f, uint8_t subtype, const char *ssid,
@@ -520,6 +578,7 @@ int main(void)
 	test_amsdu();
 	test_reorder();
 	test_rate();
+	test_rate_queue();
 	test_bss();
 	printf("units: %d checks, %d failures\n", test_checks, test_failures);
 	return test_failures != 0;

@@ -17,8 +17,8 @@
 #include "netif.h"
 #include "mt76_dext_abi.h"
 
-/* Frames taken per call, so that the radio can keep up. */
-#define READ_BATCH	32
+_Static_assert(NETIF_FRAME_MAX == MT76_FRAME_MAX,
+	       "the extension and the daemon disagree on the frame size");
 
 struct netif_dext {
 	struct netif n;
@@ -112,11 +112,10 @@ static bool dext_read(struct netif *n, int max, netif_tx_cb tx, void *ctx)
 	uint8_t frame[MT76_FRAME_MAX];
 	char drain[64];
 	uint32_t len;
-	int i;
 
 	while (read(d->pipe[0], drain, sizeof(drain)) > 0)
 		;
-	for (i = 0; i < READ_BATCH && i < max; i++) {
+	for (int i = 0; i < max; i++) {
 		slot = mt76_ring_peek(&d->shared->to_daemon, &len);
 		if (!slot)
 			break;
@@ -124,10 +123,8 @@ static bool dext_read(struct netif *n, int max, netif_tx_cb tx, void *ctx)
 		mt76_ring_consume(&d->shared->to_daemon);
 		tx(ctx, frame, len);
 	}
-	if (!mt76_ring_empty(&d->shared->to_daemon)) {
-		wake(d);	/* come back after other work */
+	if (!mt76_ring_empty(&d->shared->to_daemon))
 		return true;
-	}
 	arm(d);			/* completes at once if frames arrived */
 	return false;
 }
@@ -187,7 +184,6 @@ static void dext_status(struct netif *n, char *buf, size_t len)
 }
 
 static const struct netif_ops dext_ops = {
-	.name = "dext",
 	.destroy = dext_destroy,
 	.fd = dext_fd,
 	.read = dext_read,

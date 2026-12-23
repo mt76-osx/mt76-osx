@@ -7,13 +7,15 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <net/bpf.h>
 #include <net/if.h>
+#include <net/if_dl.h>
 #include <spawn.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -25,33 +27,24 @@ extern char **environ;
 #define IFCONFIG	"/sbin/ifconfig"
 #define IPCONFIG	"/usr/sbin/ipconfig"
 #define BPF_BUF_LEN	(512 * 1024)
+/*
+ * Names our pair for as long as it exists, so that the next daemon can remove
+ * what a crashed one left behind. The living one holds a lock on it.
+ */
+#define RECORD		"/var/run/mt76-feth"
 
 struct netif_feth {
 	struct netif n;
 	netif_log_cb log;
 	char host[IFNAMSIZ];	/* the interface macOS uses */
 	char wire[IFNAMSIZ];	/* our end */
+	int record;		/* RECORD, or -1 if another daemon has it */
 	int bpf;
 	size_t buf_len;
 	uint8_t *buf;
 	size_t got, off;	/* the part of buf not yet handed on */
 	bool up;
 };
-
-static void say(struct netif_feth *f, const char *fmt, ...)
-	__attribute__((format(printf, 2, 3)));
-
-static void say(struct netif_feth *f, const char *fmt, ...)
-{
-	char line[200];
-	va_list ap;
-
-	va_start(ap, fmt);
-	vsnprintf(line, sizeof(line), fmt, ap);
-	va_end(ap);
-	if (f->log)
-		f->log(line);
-}
 
 /* Runs a system tool without a shell. out receives its first output line. */
 static int run_tool(const char *const argv[], char *out, size_t outlen)
@@ -108,18 +101,81 @@ static int create_feth(char *name, size_t len)
 	return 0;
 }
 
+static void destroy_pair(const char *host, const char *wire)
+{
+	if (host[0]) {
+		TOOL(IPCONFIG, "set", host, "NONE");
+		TOOL(IFCONFIG, host, "destroy");
+	}
+	if (wire[0])
+		TOOL(IFCONFIG, wire, "destroy");
+}
+
+static bool has_mac(const char *name, const uint8_t mac[6])
+{
+	struct ifaddrs *list, *i;
+	bool found = false;
+
+	if (getifaddrs(&list))
+		return false;
+	for (i = list; i && !found; i = i->ifa_next) {
+		const struct sockaddr_dl *dl = (const void *)i->ifa_addr;
+
+		found = dl && dl->sdl_family == AF_LINK && dl->sdl_alen == 6 &&
+			!strcmp(i->ifa_name, name) && !memcmp(LLADDR(dl), mac, 6);
+	}
+	freeifaddrs(list);
+	return found;
+}
+
+/* Removes the pair of a daemon that did not get to do it itself. */
+static void remove_leftovers(struct netif_feth *f, const uint8_t mac[6])
+{
+	char text[64] = "", host[IFNAMSIZ] = "", wire[IFNAMSIZ] = "";
+
+	f->record = open(RECORD, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
+			 0600);
+	if (f->record < 0)
+		return;
+	if (flock(f->record, LOCK_EX | LOCK_NB)) {
+		close(f->record);
+		f->record = -1;
+		return;
+	}
+	if (pread(f->record, text, sizeof(text) - 1, 0) <= 0 ||
+	    sscanf(text, "%15s %15s", host, wire) != 2 ||
+	    strncmp(host, "feth", 4) || strncmp(wire, "feth", 4))
+		return;
+	/* Other programs make feth devices, too: be sure that it is ours. */
+	if (has_mac(host, mac)) {
+		netif_say(f->log, "removing %s, left by an earlier run", host);
+		destroy_pair(host, wire);
+	}
+}
+
+static void write_record(struct netif_feth *f)
+{
+	char text[64];
+	int n = snprintf(text, sizeof(text), "%s %s\n", f->host, f->wire);
+
+	if (f->record < 0)
+		return;
+	if (ftruncate(f->record, 0) || pwrite(f->record, text, n, 0) != n)
+		netif_say(f->log, "cannot write %s: %s", RECORD,
+			  strerror(errno));
+}
+
 static void feth_destroy(struct netif *n)
 {
 	struct netif_feth *f = (struct netif_feth *)n;
 
 	if (f->bpf >= 0)
 		close(f->bpf);
-	if (f->host[0]) {
-		TOOL(IPCONFIG, "set", f->host, "NONE");
-		TOOL(IFCONFIG, f->host, "destroy");
+	destroy_pair(f->host, f->wire);
+	if (f->record >= 0) {
+		ftruncate(f->record, 0);
+		close(f->record);
 	}
-	if (f->wire[0])
-		TOOL(IFCONFIG, f->wire, "destroy");
 	free(f->buf);
 	free(f);
 }
@@ -200,7 +256,8 @@ static void feth_input(struct netif *n, const uint8_t *frame, size_t len)
 	struct netif_feth *f = (struct netif_feth *)n;
 
 	if (f->up && write(f->bpf, frame, len) < 0 && errno != ENOBUFS)
-		say(f, "writing to %s failed: %s", f->wire, strerror(errno));
+		netif_say(f->log, "writing to %s failed: %s", f->wire,
+			  strerror(errno));
 }
 
 static void feth_set_link(struct netif *n, bool up)
@@ -212,9 +269,9 @@ static void feth_set_link(struct netif *n, bool up)
 	f->up = up;
 	/* DHCP restarts on every connection, like plugging in a cable. */
 	if (TOOL(IPCONFIG, "set", f->host, up ? "DHCP" : "NONE"))
-		say(f, "ipconfig could not configure %s", f->host);
+		netif_say(f->log, "ipconfig could not configure %s", f->host);
 	else if (up)
-		say(f, "requesting an address on %s", f->host);
+		netif_say(f->log, "requesting an address on %s", f->host);
 }
 
 static void feth_status(struct netif *n, char *buf, size_t len)
@@ -229,7 +286,6 @@ static void feth_status(struct netif *n, char *buf, size_t len)
 }
 
 static const struct netif_ops feth_ops = {
-	.name = "feth",
 	.destroy = feth_destroy,
 	.fd = feth_fd,
 	.read = feth_read,
@@ -254,12 +310,18 @@ struct netif *netif_feth_create(const uint8_t mac[6], netif_log_cb log,
 	f->n.ops = &feth_ops;
 	f->log = log;
 	f->bpf = -1;
+	remove_leftovers(f, mac);
 	snprintf(addr, sizeof(addr), "%02x:%02x:%02x:%02x:%02x:%02x", mac[0],
 		 mac[1], mac[2], mac[3], mac[4], mac[5]);
 
 	if (create_feth(f->host, sizeof(f->host)) ||
-	    create_feth(f->wire, sizeof(f->wire)) ||
-	    TOOL(IFCONFIG, f->host, "lladdr", addr) ||
+	    create_feth(f->wire, sizeof(f->wire))) {
+		snprintf(err, errlen, "cannot create a pair of feth interfaces");
+		feth_destroy(&f->n);
+		return NULL;
+	}
+	write_record(f);
+	if (TOOL(IFCONFIG, f->host, "lladdr", addr) ||
 	    TOOL(IFCONFIG, f->host, "peer", f->wire) ||
 	    TOOL(IFCONFIG, f->wire, "mtu", "1500", "up") ||
 	    TOOL(IFCONFIG, f->host, "mtu", "1500", "up")) {
@@ -271,6 +333,6 @@ struct netif *netif_feth_create(const uint8_t mac[6], netif_log_cb log,
 		feth_destroy(&f->n);
 		return NULL;
 	}
-	say(f, "network interface %s is ready", f->host);
+	netif_say(f->log, "network interface %s is ready", f->host);
 	return &f->n;
 }

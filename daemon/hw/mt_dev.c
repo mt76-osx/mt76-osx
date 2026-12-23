@@ -9,13 +9,12 @@
  * Copyright (C) Felix Fietkau, Lorenzo Bianconi, Stanislaw Gruszka).
  */
 #include "mt76x2u.h"
-#include "mt76x02_eeprom.h"
-#include "mt76x02_phy.h"
+#include "mt76x02_dma.h"
 #include "mt76x02_usb.h"
-#include "eeprom.h"
 
 #include "mt_bus.h"
 #include "mt_dev.h"
+#include "mt_frame.h"
 #include "../usb/mt_usb.h"
 
 /* Hardware BSS index of a station interface, see mt76x02_add_interface(). */
@@ -24,11 +23,6 @@
 
 #define RX_URBS		32
 #define RX_URB_SIZE	16384
-
-#define TXWI_LEN	((int)sizeof(struct mt76x02_txwi))
-
-/* Conservative regulatory ceiling applied on every channel. */
-#define MAX_REG_POWER_DBM	20
 
 static const u8 chan_2g[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 };
 static const u8 chan_5g[] = {
@@ -47,13 +41,12 @@ struct mt_dev {
 	struct device device;
 	struct ieee80211_channel channels[N_2G + N_5G];
 	u8 mcu_resp[MCU_RESP_URB_SIZE];
-	struct mt76_queue tx_queues[5];
 	int avg_rssi;
+	bool vht;
 	u8 tx_hw_key_idx;	/* pairwise key slot, 0xff when none */
 	/* Installed ciphers; they decide how a received IV is laid out. */
 	enum mt_cipher pair_cipher;
 	enum mt_cipher group_cipher[4];
-	bool initialized;
 };
 
 static mt_dev *to_mt_dev(struct mt76x02_dev *x)
@@ -91,8 +84,7 @@ void mt76u_queues_deinit(struct mt76_dev *dev)
 int mt76_register_device(struct mt76_dev *dev, bool vht,
 			 struct ieee80211_rate *rates, int n_rates)
 {
-	(void)dev;
-	(void)vht;
+	to_mt_dev(container_of(dev, struct mt76x02_dev, mt76))->vht = vht;
 	(void)rates;
 	(void)n_rates;
 	return 0;
@@ -121,7 +113,6 @@ int mt76_get_min_avg_rssi(struct mt76_dev *dev, u8 phy_idx)
 }
 
 /* Radar detection is for access points. */
-void mt76x02_phy_dfs_adjust_agc(struct mt76x02_dev *dev);
 void mt76x02_phy_dfs_adjust_agc(struct mt76x02_dev *dev)
 {
 	(void)dev;
@@ -139,7 +130,6 @@ void mt76x02_mac_set_bssid(struct mt76x02_dev *dev, u8 idx, const u8 *addr)
 
 void mt76x02_mac_setaddr(struct mt76x02_dev *dev, const u8 *addr)
 {
-	static const u8 null_addr[ETH_ALEN] = {};
 	static const u8 zero[ETH_ALEN] = {};
 	int i;
 
@@ -167,7 +157,7 @@ void mt76x02_mac_setaddr(struct mt76x02_dev *dev, const u8 *addr)
 	mt76_rmw_field(dev, MT_MAC_BSSID_DW1, MT_MAC_BSSID_DW1_MBEACON_N, 7);
 
 	for (i = 0; i < 16; i++)
-		mt76x02_mac_set_bssid(dev, i, null_addr);
+		mt76x02_mac_set_bssid(dev, i, zero);
 }
 
 void mt76x02_mac_wcid_setup(struct mt76x02_dev *dev, u8 idx, u8 vif_idx,
@@ -283,6 +273,8 @@ int mt_dev_set_key(mt_dev *d, bool pairwise, int key_idx, enum mt_cipher cipher,
 				 key_data);
 	}
 	memset_s(key_data, sizeof(key_data), 0, sizeof(key_data));
+	/* Let frames decrypted with the previous key arrive over USB. */
+	msleep(2);
 	return 0;
 }
 
@@ -348,9 +340,9 @@ void mt_dev_set_rx_ba(mt_dev *d, int tid, bool on)
 
 void mt_dev_set_bssid(mt_dev *d, const uint8_t *bssid)
 {
-	static const u8 null_addr[ETH_ALEN] = {};
+	static const u8 zero[ETH_ALEN] = {};
 
-	mt76x02_mac_set_bssid(&d->x, STA_VIF_IDX, bssid ? bssid : null_addr);
+	mt76x02_mac_set_bssid(&d->x, STA_VIF_IDX, bssid ? bssid : zero);
 }
 
 static void set_tx_protection(struct mt76x02_dev *dev, bool legacy_prot,
@@ -570,8 +562,8 @@ static void init_channels(mt_dev *d)
 					    IEEE80211_CHAN_NO_IR;
 		}
 		c->dfs_state = NL80211_DFS_USABLE;
-		c->max_reg_power = MAX_REG_POWER_DBM;
-		c->max_power = MAX_REG_POWER_DBM;
+		c->max_reg_power = MT_MAX_TX_POWER_DBM;
+		c->max_power = MT_MAX_TX_POWER_DBM;
 	}
 }
 
@@ -586,6 +578,9 @@ void mt_dev_set_log_sink(void (*sink)(int level, const char *line))
 {
 	user_log_sink = sink;
 	mt_log_set_sink(sink ? forward_log : NULL);
+	/* The sink has its own idea of what to show. */
+	if (sink)
+		mt_log_set_level(MT_LOG_DEBUG);
 }
 
 int mt_dev_open(mt_dev **out, struct mt_usb *usb, const char *firmware_dir,
@@ -646,7 +641,6 @@ int mt_dev_open(mt_dev **out, struct mt_usb *usb, const char *firmware_dir,
 		free(d);
 		return ret;
 	}
-	d->initialized = true;
 	set_bit(MT76_STATE_INITIALIZED, &dev->mphy.state);
 	mt76x2_init_txpower(dev, &dev->mphy.sband_2g.sband);
 	mt76x2_init_txpower(dev, &dev->mphy.sband_5g.sband);
@@ -659,7 +653,7 @@ void mt_dev_close(mt_dev *d)
 {
 	if (!d)
 		return;
-	if (d->initialized && !mt_dev_gone(d)) {
+	if (!mt_dev_gone(d)) {
 		clear_bit(MT76_STATE_RUNNING, &d->x.mphy.state);
 		mt76x2u_cleanup(&d->x);
 	}
@@ -678,9 +672,9 @@ void mt_dev_macaddr(const mt_dev *d, uint8_t out[6])
 	memcpy(out, d->x.mphy.macaddr, 6);
 }
 
-void mt_dev_set_macaddr(mt_dev *d, const uint8_t addr[6])
+bool mt_dev_has_vht(const mt_dev *d)
 {
-	mt76x02_mac_setaddr(&d->x, addr);
+	return d->vht;
 }
 
 uint32_t mt_dev_asic_rev(const mt_dev *d)
@@ -703,12 +697,10 @@ void mt_dev_channel_info(const mt_dev *d, int i, struct mt_chan_info *out)
 {
 	const struct ieee80211_channel *c = &d->channels[i];
 
-	out->band = c->band == NL80211_BAND_2GHZ ? MT_BAND_2G : MT_BAND_5G;
 	out->number = c->hw_value;
 	out->freq = c->center_freq;
 	out->radar = c->flags & IEEE80211_CHAN_RADAR;
 	out->no_ir = c->flags & IEEE80211_CHAN_NO_IR;
-	out->max_power_dbm = c->max_power;
 }
 
 int mt_dev_find_channel(const mt_dev *d, int freq)
@@ -775,9 +767,7 @@ int mt_dev_start(mt_dev *d)
 
 	mac_reset_counters(dev);
 	mt76_wr(dev, MT_MAC_SYS_CTRL, MT_MAC_SYS_CTRL_ENABLE_TX);
-	if (!__mt76_poll(&dev->mt76, MT_WPDMA_GLO_CFG,
-			 MT_WPDMA_GLO_CFG_TX_DMA_BUSY |
-			 MT_WPDMA_GLO_CFG_RX_DMA_BUSY, 0, 200000))
+	if (!mt76x02_wait_for_wpdma(&dev->mt76, 200000))
 		return -ETIMEDOUT;
 	mt76_wr(dev, MT_RX_FILTR_CFG, dev->mt76.rxfilter);
 	mt76_wr(dev, MT_MAC_SYS_CTRL,
@@ -785,25 +775,6 @@ int mt_dev_start(mt_dev *d)
 
 	set_bit(MT76_STATE_RUNNING, &dev->mphy.state);
 	return 0;
-}
-
-void mt_dev_stop(mt_dev *d)
-{
-	clear_bit(MT76_STATE_RUNNING, &d->x.mphy.state);
-	if (!mt_dev_gone(d))
-		mt76x2u_mac_stop(&d->x);
-}
-
-void mt_dev_set_monitor(mt_dev *d, bool on)
-{
-	struct mt76x02_dev *dev = &d->x;
-
-	/* The PROMISC bit drops frames that are not addressed to us. */
-	if (on)
-		dev->mt76.rxfilter &= ~MT_RX_FILTR_CFG_PROMISC;
-	else
-		dev->mt76.rxfilter |= MT_RX_FILTR_CFG_PROMISC;
-	mt76_wr(dev, MT_RX_FILTR_CFG, dev->mt76.rxfilter);
 }
 
 void mt_dev_calibrate(mt_dev *d, int avg_rssi)
@@ -823,8 +794,7 @@ void mt_dev_mac_check(mt_dev *d)
 
 	mt_log(MT_LOG_WARN, "MAC error detected, resetting the MAC");
 	mt76_wr(dev, MT_MAC_SYS_CTRL, 0);
-	if (__mt76_poll_msec(&dev->mt76, MT_MAC_STATUS,
-			     MT_MAC_STATUS_TX | MT_MAC_STATUS_RX, 0, 100)) {
+	if (mt76x02_wait_for_txrx_idle(&dev->mt76)) {
 		mt76_set(dev, MT_MAC_SYS_CTRL, MT_MAC_SYS_CTRL_RESET_CSR);
 		udelay(10);
 	}
@@ -834,174 +804,34 @@ void mt_dev_mac_check(mt_dev *d)
 
 /* Data path */
 
-static u16 rate_to_hw(const struct mt_rate *r)
+static struct mt_frame_ctx frame_ctx(mt_dev *d)
 {
-	static const u8 hw_phy[] = {
-		[MT_PHY_CCK] = MT_PHY_TYPE_CCK,
-		[MT_PHY_OFDM] = MT_PHY_TYPE_OFDM,
-		[MT_PHY_HT] = MT_PHY_TYPE_HT,
-		[MT_PHY_VHT] = MT_PHY_TYPE_VHT,
+	struct mt76x02_dev *dev = &d->x;
+	struct mt_frame_ctx c = {
+		.rev = mt76_rev(&dev->mt76),
+		.nstreams = dev->mphy.chainmask & 0xf,
+		.pair_key = d->tx_hw_key_idx != 0xff,
+		.pair_cipher = d->pair_cipher,
+		.rssi_offset = { dev->cal.rx.rssi_offset[0],
+				 dev->cal.rx.rssi_offset[1] },
+		.lna_gain = dev->cal.rx.lna_gain,
 	};
-	u8 idx = r->mcs;
-	u8 bw = r->bw;
-	u16 val;
 
-	if (r->phy == MT_PHY_VHT)
-		idx = ((r->nss - 1) << 4) | r->mcs;
-	if (r->phy == MT_PHY_CCK || r->phy == MT_PHY_OFDM)
-		bw = 0;
-
-	val = FIELD_PREP(MT_RXWI_RATE_INDEX, idx) |
-	      FIELD_PREP(MT_RXWI_RATE_PHY, hw_phy[r->phy]) |
-	      FIELD_PREP(MT_RXWI_RATE_BW, bw);
-	if (r->sgi && (r->phy == MT_PHY_HT || r->phy == MT_PHY_VHT))
-		val |= MT_RXWI_RATE_SGI;
-	return val;
-}
-
-static void rate_from_hw(u16 val, struct mt_rate *r)
-{
-	u8 idx = FIELD_GET(MT_RXWI_RATE_INDEX, val);
-
-	memset(r, 0, sizeof(*r));
-	r->nss = 1;
-	r->bw = FIELD_GET(MT_RXWI_RATE_BW, val);
-	r->sgi = val & MT_RXWI_RATE_SGI;
-	switch (FIELD_GET(MT_RXWI_RATE_PHY, val)) {
-	case MT_PHY_TYPE_CCK:
-		r->phy = MT_PHY_CCK;
-		r->mcs = idx & 3;
-		break;
-	case MT_PHY_TYPE_OFDM:
-		r->phy = MT_PHY_OFDM;
-		r->mcs = idx & 7;
-		break;
-	case MT_PHY_TYPE_HT:
-	case MT_PHY_TYPE_HT_GF:
-		r->phy = MT_PHY_HT;
-		r->mcs = idx;
-		r->nss = 1 + (idx >> 3);
-		break;
-	default:
-		r->phy = MT_PHY_VHT;
-		r->mcs = idx & 0xf;
-		r->nss = 1 + ((idx >> 4) & 3);
-		break;
-	}
-}
-
-static int hdrlen_80211(const u8 *frame, size_t len)
-{
-	u16 fc;
-	int hdr = 24;
-
-	if (len < 2)
-		return -1;
-	fc = get_unaligned_le16(frame);
-	switch (fc & 0x000c) {
-	case 0x0000: /* management */
-		if (fc & 0x8000)
-			hdr += 4;
-		break;
-	case 0x0004: /* control */
-		hdr = ((fc & 0x00f0) == 0x00c0 || (fc & 0x00f0) == 0x00d0) ?
-		      10 : 16;
-		break;
-	case 0x0008: /* data */
-		if ((fc & 0x0300) == 0x0300)
-			hdr += 6;
-		if (fc & 0x0080) {
-			hdr += 2;
-			if (fc & 0x8000)
-				hdr += 4;
-		}
-		break;
-	default:
-		return -1;
-	}
-	return (size_t)hdr <= len ? hdr : -1;
+	memcpy(c.group_cipher, d->group_cipher, sizeof(c.group_cipher));
+	return c;
 }
 
 int mt_dev_tx(mt_dev *d, const uint8_t *frame, size_t len,
 	      const struct mt_tx_params *p)
 {
-	struct mt76x02_dev *dev = &d->x;
-	u8 buf[MT_DMA_HDR_LEN + 20 + 2 + 2400 + 16];
-	struct mt76x02_txwi txwi = {};
-	int hdrlen = hdrlen_80211(frame, len);
-	size_t pad, body, total;
-	bool hwkey = p->hw_encrypt && p->station && d->tx_hw_key_idx != 0xff;
-	u8 nstreams = dev->mphy.chainmask & 0xf;
-	u16 flags = 0;
-	u32 info;
+	struct mt_frame_ctx c = frame_ctx(d);
+	u8 buf[MT_FRAME_BUF_LEN];
+	int n = mt_frame_encode(&c, frame, len, p, buf);
 
-	if (hdrlen < 0 || len > 2400)
-		return -EINVAL;
-	/* Never put a frame that asked for encryption on the air in clear. */
-	if (p->hw_encrypt && !hwkey)
-		return -EACCES;
-
-	/*
-	 * Once the station entry holds a key, a frame that must stay in clear
-	 * (or is already encrypted) may not refer to it.
-	 */
-	txwi.wcid = (p->station && (hwkey || d->tx_hw_key_idx == 0xff)) ?
-		    MT_WCID_AP : 0xff;
-	txwi.rate = cpu_to_le16(rate_to_hw(&p->rate));
-
-	if (nstreams > 1 && mt76_rev(&dev->mt76) >= MT76XX_REV_E4)
-		txwi.txstream = 0x13;
-	else if (nstreams > 1 && mt76_rev(&dev->mt76) >= MT76XX_REV_E3 &&
-		 p->rate.phy < MT_PHY_HT)
-		txwi.txstream = 0x93;
-
-	if (p->ldpc && p->rate.phy >= MT_PHY_HT)
-		txwi.rate |= cpu_to_le16(MT_RXWI_RATE_LDPC);
-	if (p->stbc && p->rate.phy >= MT_PHY_HT && p->rate.nss == 1)
-		txwi.rate |= cpu_to_le16(MT_RXWI_RATE_STBC);
-	if (!p->no_ack)
-		txwi.ack_ctl |= MT_TXWI_ACK_CTL_REQ;
-	if (p->assign_seq)
-		txwi.ack_ctl |= MT_TXWI_ACK_CTL_NSEQ;
-	if (p->ampdu && p->station) {
-		int ba_size = (8 << p->ampdu_factor) - 1;
-		u8 density = p->ampdu_density < 5 ? 5 : p->ampdu_density;
-
-		txwi.ack_ctl |= FIELD_PREP(MT_TXWI_ACK_CTL_BA_WINDOW,
-					   min(63, ba_size));
-		flags |= MT_TXWI_FLAGS_AMPDU |
-			 FIELD_PREP(MT_TXWI_FLAGS_MPDU_DENSITY, density);
-	}
-	txwi.flags = cpu_to_le16(flags);
-	txwi.len_ctl = cpu_to_le16(len);
-	/* 1 is "no skb"; with the rate flag the status entry names its rate. */
-	txwi.pktid = 0x80 | (le16_to_cpu(txwi.rate) & 0x1f) | (p->ac << 5);
-	if (p->no_ack)
-		txwi.pktid = 0;
-
-	pad = (hdrlen % 4) ? 2 : 0;
-	body = TXWI_LEN + len + pad;
-
-	info = FIELD_PREP(MT_TXD_INFO_LEN, round_up(body, 4)) |
-	       FIELD_PREP(MT_TXD_INFO_DPORT, WLAN_PORT) |
-	       FIELD_PREP(MT_TXD_INFO_QSEL, MT_QSEL_EDCA) |
-	       MT_TXD_INFO_80211;
-	if (!hwkey)
-		info |= MT_TXD_INFO_WIV;
-
-	total = MT_DMA_HDR_LEN + round_up(body, 4) + 4;
-	memset(buf, 0, total);
-	put_unaligned_le32(info, buf);
-	memcpy(buf + MT_DMA_HDR_LEN, &txwi, TXWI_LEN);
-	memcpy(buf + MT_DMA_HDR_LEN + TXWI_LEN, frame, hdrlen);
-	memcpy(buf + MT_DMA_HDR_LEN + TXWI_LEN + hdrlen + pad, frame + hdrlen,
-	       len - hdrlen);
-
-	int ret = mt_usb_bulk_out_async(dev->mt76.transport,
-					MT_EP_OUT_AC_BE + p->ac, buf,
-					(int)total);
-
-	return ret < 0 ? ret : 0;
+	if (n > 0)
+		n = mt_usb_bulk_out_async(d->x.mt76.transport,
+					  MT_EP_OUT_AC_BE + p->ac, buf, n);
+	return n < 0 ? n : 0;
 }
 
 void mt_dev_tx_flush(mt_dev *d, int timeout_ms)
@@ -1019,102 +849,16 @@ void mt_dev_tx_flush(mt_dev *d, int timeout_ms)
 
 int mt_dev_parse_rx(mt_dev *d, uint8_t *buf, size_t n, struct mt_rx_info *out)
 {
-	struct mt76x02_dev *dev = &d->x;
-	struct mt76x02_rxwi rxwi;
-	size_t dma_len, avail, len, pad_len = 0;
-	u32 rxinfo, ctl;
-	u8 *frame;
-	u8 pn_len;
-	int hdrlen, i, nstreams = dev->mphy.chainmask & 0xf;
-	int signal = -128;
+	struct mt_frame_ctx c = frame_ctx(d);
 
-	memset(out, 0, sizeof(*out));
-
-	if (n < MT_DMA_HDR_LEN + sizeof(rxwi) + MT_FCE_INFO_LEN)
-		return -EINVAL;
-	dma_len = get_unaligned_le16(buf);
-	if (!dma_len || dma_len + MT_DMA_HDR_LEN > n || (dma_len & 3) ||
-	    dma_len < sizeof(rxwi))
-		return -EINVAL;
-
-	memcpy(&rxwi, buf + MT_DMA_HDR_LEN, sizeof(rxwi));
-	frame = buf + MT_DMA_HDR_LEN + sizeof(rxwi);
-	avail = dma_len - sizeof(rxwi);
-
-	rxinfo = le32_to_cpu(rxwi.rxinfo);
-	ctl = le32_to_cpu(rxwi.ctl);
-
-	if (rxinfo & MT_RXINFO_CRCERR)
-		return -EBADMSG;
-	if (rxinfo & MT_RXINFO_L2PAD)
-		pad_len += 2;
-
-	len = FIELD_GET(MT_RXWI_CTL_MPDU_LEN, ctl);
-	hdrlen = hdrlen_80211(frame, avail);
-	if (hdrlen < 0 || len < (size_t)hdrlen)
-		return -EINVAL;
-
-	out->wcid = FIELD_GET(MT_RXWI_CTL_WCID, ctl);
-	out->decrypted = rxinfo & MT_RXINFO_DECRYPT;
-	out->bad_crypto = rxinfo & (MT_RXINFO_ICVERR | MT_RXINFO_MICERR);
-
-	pn_len = FIELD_GET(MT_RXINFO_PN_LEN, rxinfo);
-	if (pn_len) {
-		size_t offset = hdrlen + pad_len;
-		const u8 *iv = frame + offset;
-		enum mt_cipher cipher;
-
-		if (offset + 8 > avail)
-			return -EINVAL;
-
-		/* Address 1 of a received frame says which key protected it. */
-		cipher = (frame[4] & 1) ? d->group_cipher[iv[3] >> 6] :
-					  d->pair_cipher;
-		out->pn = (u64)iv[4] << 16 | (u64)iv[5] << 24 |
-			  (u64)iv[6] << 32 | (u64)iv[7] << 40;
-		if (cipher == MT_CIPHER_TKIP)
-			out->pn |= (u64)iv[0] << 8 | iv[2];
-		else
-			out->pn |= (u64)iv[1] << 8 | iv[0];
-		out->has_pn = true;
-		out->key_idx = iv[3] >> 6;
-
-		if (rxinfo & MT_RXINFO_FRAG) {
-			out->iv_present = true;
-		} else {
-			if (len < (size_t)(pn_len << 2) + hdrlen)
-				return -EINVAL;
-			pad_len += pn_len << 2;
-			len -= pn_len << 2;
-		}
-	}
-
-	if (pad_len + hdrlen > avail || pad_len + len > avail)
-		return -EINVAL;
-	if (pad_len) {
-		memmove(frame + pad_len, frame, hdrlen);
-		frame += pad_len;
-	}
-
-	for (i = 0; i < nstreams && i < 2; i++) {
-		int s = (s8)rxwi.rssi[i] + dev->cal.rx.rssi_offset[i] -
-			dev->cal.rx.lna_gain;
-
-		if (s > signal)
-			signal = s;
-	}
-
-	rate_from_hw(le16_to_cpu(rxwi.rate), &out->rate);
-	out->frame = frame;
-	out->len = len;
-	out->signal = (s8)max(-128, min(0, signal));
-	return 0;
+	return mt_frame_decode(&c, buf, n, out);
 }
 
 bool mt_dev_read_tx_status(mt_dev *d, struct mt_tx_status *out)
 {
 	struct mt76x02_dev *dev = &d->x;
 	u32 stat1, stat2;
+	u8 pktid;
 
 	stat2 = mt76_rr(dev, MT_TX_STAT_FIFO_EXT);
 	stat1 = mt76_rr(dev, MT_TX_STAT_FIFO);
@@ -1122,10 +866,12 @@ bool mt_dev_read_tx_status(mt_dev *d, struct mt_tx_status *out)
 		return false;
 
 	out->success = stat1 & MT_TX_STAT_FIFO_SUCCESS;
-	out->aggregated = stat1 & MT_TX_STAT_FIFO_AGGR;
 	out->ack_required = stat1 & MT_TX_STAT_FIFO_ACKREQ;
 	out->wcid = FIELD_GET(MT_TX_STAT_FIFO_WCID, stat1);
-	rate_from_hw(FIELD_GET(MT_TX_STAT_FIFO_RATE, stat1), &out->rate);
+	mt_frame_rate(FIELD_GET(MT_TX_STAT_FIFO_RATE, stat1), &out->rate);
 	out->retries = FIELD_GET(MT_TX_STAT_FIFO_EXT_RETRY, stat2);
+	pktid = FIELD_GET(MT_TX_STAT_FIFO_EXT_PKTID, stat2);
+	out->queued = pktid & MT_FRAME_PKTID_HAS_RATE ?
+		      pktid & MT_PKTID_RATE : mt_rate_index(&out->rate);
 	return true;
 }

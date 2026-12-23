@@ -10,48 +10,36 @@
  */
 
 #include "includes.h"
-#include <fcntl.h>
-#include <pthread.h>
 
 #include "common.h"
 #include "eloop.h"
 #include "common/ieee802_11_defs.h"
-#include "common/wpa_common.h"
 #include "driver.h"
 
 #include "mt_usb.h"
 #include "mt_dev.h"
 #include "wlan.h"
 #include "netif.h"
+#include "rx_queue.h"
+#include "survey.h"
 #include "mt76_daemon.h"
 
-#define RXQ_MAX_FRAMES	2048
 #define RX_BATCH	128
 #define TX_BACKLOG_MAX	48
 
-struct rx_node {
-	struct rx_node *next;
-	size_t len;
-	u8 data[];
-};
+/* How often to look whether the host may send again. */
+#define TX_ROOM_POLL_US	500
+#define TX_HELD_POLL_US	5000
 
 struct mt76_drv {
 	void *ctx;			/* struct wpa_supplicant */
-	char ifname[32];
 	mt_usb *usb;
 	mt_dev *dev;
 	wlan *wl;
 	struct netif *netif;
 	u8 mac[ETH_ALEN];
-	char firmware_dir[512];
 	char netif_kind[16];
-
-	/* filled on the USB queue, drained on the event loop */
-	pthread_mutex_t lock;
-	struct rx_node *rx_head, *rx_tail;
-	int rx_count;
-	unsigned long rx_overflow;
-	int pipe[2];
+	rx_queue *rxq;	/* filled on the USB queue, drained on the event loop */
 
 	int netif_fd;
 	int power_fd;
@@ -110,6 +98,16 @@ static void drv_netif_tx(void *ctx, const u8 *frame, size_t len)
 	wlan_send_ethernet(drv->wl, frame, len);
 }
 
+/* Ends the process; the supervisor decides what happens next. */
+static void drv_give_up(struct mt76_drv *drv, enum mt76_exit_reason reason,
+			const char *why)
+{
+	wpa_printf(MSG_ERROR, "mt76: %s", why);
+	drv->stopping = true;
+	mt76_daemon_set_exit_reason(reason);
+	eloop_terminate();
+}
+
 static void drv_timer(void *eloop_ctx, void *timeout_ctx)
 {
 	struct mt76_drv *drv = eloop_ctx;
@@ -119,16 +117,21 @@ static void drv_timer(void *eloop_ctx, void *timeout_ctx)
 	if (drv->stopping)
 		return;
 	if (mt_dev_gone(drv->dev)) {
-		wpa_printf(MSG_ERROR, "mt76: the adapter was removed");
-		drv->stopping = true;
-		mt76_daemon_set_exit_reason(MT76_EXIT_DEVICE_GONE);
-		eloop_terminate();
+		drv_give_up(drv, MT76_EXIT_DEVICE_GONE,
+			    "the adapter was removed");
 		return;
 	}
 
 	next = wlan_poll(drv->wl);
+	if (wlan_radio_failed(drv->wl)) {
+		/* a new process resets the adapter first */
+		drv_give_up(drv, MT76_EXIT_DEVICE_ERROR,
+			    "the radio has stopped responding");
+		return;
+	}
 	now = drv_now_ms(drv);
-	if (drv->netif && drv->netif->ops->tick) {
+	/* What it sends has to wait for the end of a scan, too. */
+	if (drv->netif && drv->netif->ops->tick && !wlan_tx_held(drv->wl)) {
 		t = drv->netif->ops->tick(drv->netif, now, drv_netif_tx, drv);
 		if (t && t < next)
 			next = t;
@@ -148,13 +151,21 @@ static void drv_netif_readable(int sock, void *eloop_ctx, void *sock_ctx);
 
 static void drv_netif_resume(void *eloop_ctx, void *timeout_ctx);
 
+static void drv_netif_retry(struct mt76_drv *drv)
+{
+	eloop_register_timeout(0, wlan_tx_held(drv->wl) ? TX_HELD_POLL_US :
+			       TX_ROOM_POLL_US, drv_netif_resume, drv, NULL);
+}
+
 /*
- * Takes no more frames from the host than the USB queue has room for, so that
- * the rest wait in the host's queue instead of being dropped here.
+ * Takes no more frames from the host than the USB queue has room for, and none
+ * while a scan has the radio on another channel, so that the rest wait in the
+ * host's queue instead of being dropped here.
  */
 static void drv_netif_pump(struct mt76_drv *drv)
 {
-	int room = TX_BACKLOG_MAX - mt_usb_tx_inflight(drv->usb);
+	int room = wlan_tx_held(drv->wl) ? 0 :
+		TX_BACKLOG_MAX - mt_usb_tx_inflight(drv->usb);
 	bool more = true;
 
 	if (room > 0)
@@ -164,7 +175,7 @@ static void drv_netif_pump(struct mt76_drv *drv)
 		return;
 	drv->netif_paused = true;
 	eloop_unregister_read_sock(drv->netif_fd);
-	eloop_register_timeout(0, 500, drv_netif_resume, drv, NULL);
+	drv_netif_retry(drv);
 }
 
 static void drv_netif_resume(void *eloop_ctx, void *timeout_ctx)
@@ -173,8 +184,9 @@ static void drv_netif_resume(void *eloop_ctx, void *timeout_ctx)
 
 	if (!drv->netif_paused || drv->stopping)
 		return;
-	if (mt_usb_tx_inflight(drv->usb) > TX_BACKLOG_MAX / 2) {
-		eloop_register_timeout(0, 500, drv_netif_resume, drv, NULL);
+	if (wlan_tx_held(drv->wl) ||
+	    mt_usb_tx_inflight(drv->usb) > TX_BACKLOG_MAX / 2) {
+		drv_netif_retry(drv);
 		return;
 	}
 	drv->netif_paused = false;
@@ -201,81 +213,34 @@ static void drv_set_link(struct mt76_drv *drv, bool up)
 
 static void drv_usb_rx(void *ctx, const u8 *data, size_t len)
 {
-	struct mt76_drv *drv = ctx;
-	struct rx_node *n = malloc(sizeof(*n) + len);
-	bool wake;
-
-	if (!n)
-		return;
-	n->next = NULL;
-	n->len = len;
-	memcpy(n->data, data, len);
-
-	pthread_mutex_lock(&drv->lock);
-	if (drv->rx_count >= RXQ_MAX_FRAMES) {
-		drv->rx_overflow++;
-		pthread_mutex_unlock(&drv->lock);
-		free(n);
-		return;
-	}
-	wake = !drv->rx_head;
-	if (drv->rx_tail)
-		drv->rx_tail->next = n;
-	else
-		drv->rx_head = n;
-	drv->rx_tail = n;
-	drv->rx_count++;
-	pthread_mutex_unlock(&drv->lock);
-
-	if (wake && write(drv->pipe[1], "", 1) < 0) {
-		/* the pipe is full, so a wakeup is already pending */
-	}
+	rx_queue_push(ctx, data, len);
 }
 
-static struct rx_node * drv_rx_pop(struct mt76_drv *drv)
+static bool drv_rx_one(void *ctx, u8 *data, size_t len, u32 epoch)
 {
-	struct rx_node *n;
+	struct mt76_drv *drv = ctx;
 
-	pthread_mutex_lock(&drv->lock);
-	n = drv->rx_head;
-	if (n) {
-		drv->rx_head = n->next;
-		if (!drv->rx_head)
-			drv->rx_tail = NULL;
-		drv->rx_count--;
-	}
-	pthread_mutex_unlock(&drv->lock);
-	return n;
+	wlan_rx(drv->wl, data, len, epoch);
+	return !drv->stopping;
 }
 
 static void drv_rx_ready(int sock, void *eloop_ctx, void *sock_ctx)
 {
 	struct mt76_drv *drv = eloop_ctx;
-	char tmp[64];
-	struct rx_node *n;
-	int i;
-	bool more;
 
-	while (read(sock, tmp, sizeof(tmp)) > 0)
-		;
-	for (i = 0; i < RX_BATCH && !drv->stopping; i++) {
-		n = drv_rx_pop(drv);
-		if (!n)
-			break;
-		wlan_rx(drv->wl, n->data, n->len);
-		free(n);
-	}
-	/* Give timers and sockets a turn before taking the rest. */
-	pthread_mutex_lock(&drv->lock);
-	more = drv->rx_head != NULL;
-	pthread_mutex_unlock(&drv->lock);
-	if (more && write(drv->pipe[1], "", 1) < 0) {
-		/* already pending */
-	}
+	/* Limited, to give timers and sockets a turn before the rest. */
+	rx_queue_dispatch(drv->rxq, RX_BATCH, drv_rx_one, drv);
 	drv_kick(drv);
 }
 
 /* Events from the 802.11 layer */
+
+static u32 cb_new_rx_epoch(void *ctx)
+{
+	struct mt76_drv *drv = ctx;
+
+	return rx_queue_new_epoch(drv->rxq);
+}
 
 static void drv_scan_done_event(void *eloop_ctx, void *timeout_ctx)
 {
@@ -443,6 +408,7 @@ static void cb_ethernet(void *ctx, const u8 *frame, size_t len)
 static const struct wlan_callbacks drv_wlan_cb = {
 	.now_ms = drv_now_ms,
 	.log = drv_wlan_log,
+	.new_rx_epoch = cb_new_rx_epoch,
 	.scan_done = cb_scan_done,
 	.auth = cb_auth,
 	.auth_timeout = cb_auth_timeout,
@@ -474,8 +440,6 @@ const u8 * mt76_drv_mac(void)
 
 static void drv_free(struct mt76_drv *drv)
 {
-	struct rx_node *n;
-
 	drv->stopping = true;
 	eloop_cancel_timeout(drv_timer, drv, ELOOP_ALL_CTX);
 	eloop_cancel_timeout(drv_netif_resume, drv, ELOOP_ALL_CTX);
@@ -495,14 +459,9 @@ static void drv_free(struct mt76_drv *drv)
 	/* Shuts the MAC down first; this also stops USB receive. */
 	mt_dev_close(drv->dev);
 	mt_usb_close(drv->usb);
-	if (drv->pipe[0] >= 0) {
-		eloop_unregister_read_sock(drv->pipe[0]);
-		close(drv->pipe[0]);
-		close(drv->pipe[1]);
-	}
-	while ((n = drv_rx_pop(drv)))
-		free(n);
-	pthread_mutex_destroy(&drv->lock);
+	if (drv->rxq)
+		eloop_unregister_read_sock(rx_queue_fd(drv->rxq));
+	rx_queue_free(drv->rxq);
 	if (global_drv == drv)
 		global_drv = NULL;
 	os_free(drv);
@@ -529,6 +488,7 @@ static void * drv_init2(void *ctx, const char *ifname, void *global_priv,
 	struct mt76_drv *drv;
 	const char *fw;
 	char err[256] = "";
+	int ret;
 
 	if (global_drv) {
 		wpa_printf(MSG_ERROR, "mt76: only one interface is supported");
@@ -538,33 +498,31 @@ static void * drv_init2(void *ctx, const char *ifname, void *global_priv,
 	if (!drv)
 		return NULL;
 	drv->ctx = ctx;
-	drv->pipe[0] = drv->pipe[1] = -1;
 	drv->netif_fd = -1;
 	drv->power_fd = -1;
-	pthread_mutex_init(&drv->lock, NULL);
-	os_strlcpy(drv->ifname, ifname, sizeof(drv->ifname));
 	os_strlcpy(drv->netif_kind, "test", sizeof(drv->netif_kind));
 	fw = getenv("MT76_FIRMWARE_DIR");
-	os_strlcpy(drv->firmware_dir, fw ? fw : mt76_default_firmware_dir(),
-		   sizeof(drv->firmware_dir));
+	if (!fw)
+		fw = mt76_default_firmware_dir();
 
-	if (pipe(drv->pipe)) {
-		drv->pipe[0] = -1;
+	drv->rxq = rx_queue_new();
+	if (!drv->rxq)
 		goto fail;
-	}
-	fcntl(drv->pipe[0], F_SETFL, O_NONBLOCK);
-	fcntl(drv->pipe[1], F_SETFL, O_NONBLOCK);
-	eloop_register_read_sock(drv->pipe[0], drv_rx_ready, drv, NULL);
+	eloop_register_read_sock(rx_queue_fd(drv->rxq), drv_rx_ready, drv,
+				 NULL);
 
-	mt76_daemon_hook_logging(drv_hw_log);
-	if (mt_usb_open(&drv->usb, err, sizeof(err))) {
+	mt_dev_set_log_sink(drv_hw_log);
+	ret = mt_usb_open(&drv->usb, err, sizeof(err));
+	if (ret) {
 		wpa_printf(MSG_ERROR, "mt76: USB: %s", err);
-		mt76_daemon_set_exit_reason(MT76_EXIT_NO_DEVICE);
+		mt76_daemon_set_exit_reason(ret == -ENODEV ?
+					    MT76_EXIT_NO_DEVICE :
+					    MT76_EXIT_DEVICE_ERROR);
 		goto fail;
 	}
 	wpa_printf(MSG_INFO, "mt76: %s", mt_usb_description(drv->usb));
-	if (mt_dev_open(&drv->dev, drv->usb, drv->firmware_dir, drv_usb_rx,
-			drv, err, sizeof(err))) {
+	if (mt_dev_open(&drv->dev, drv->usb, fw, drv_usb_rx, drv->rxq, err,
+			sizeof(err))) {
 		wpa_printf(MSG_ERROR, "mt76: %s", err);
 		mt76_daemon_set_exit_reason(MT76_EXIT_DEVICE_ERROR);
 		goto fail;
@@ -767,9 +725,11 @@ static int drv_authenticate(void *priv, struct wpa_driver_auth_params *params)
 	req.ies = params->ie;
 	req.ies_len = params->ie_len;
 
-	if (wlan_get_state(drv->wl) == WLAN_ASSOCIATED)
-		drv_set_link(drv, false);
 	ret = wlan_authenticate(drv->wl, &req);
+	/* wpa_supplicant has left the old network, even if this was refused. */
+	if (ret)
+		wlan_deauthenticate(drv->wl, NULL, WLAN_REASON_DEAUTH_LEAVING);
+	drv_set_link(drv, false);
 	drv_kick(drv);
 	return ret;
 }
@@ -854,16 +814,6 @@ static int drv_set_key(void *priv, struct wpa_driver_set_key_params *params)
 			    params->key, params->key_len) ? -1 : 0;
 }
 
-static int drv_send_mlme(void *priv, const u8 *data, size_t data_len,
-			 int noack, unsigned int freq, const u16 *csa_offs,
-			 size_t csa_offs_len, int no_encrypt,
-			 unsigned int wait, int link_id)
-{
-	struct mt76_drv *drv = priv;
-
-	return wlan_send_mgmt(drv->wl, data, data_len) ? -1 : 0;
-}
-
 static int drv_send_action(void *priv, unsigned int freq, unsigned int wait,
 			   const u8 *dst, const u8 *src, const u8 *bssid,
 			   const u8 *data, size_t data_len, int no_cck,
@@ -944,8 +894,6 @@ int mt76_survey(void *priv, const char *request, char *reply, size_t size,
 		int station_idle)
 {
 	struct mt76_drv *drv = priv;
-	size_t used = 0, index, end, count;
-	u64 now = drv_now_ms(drv);
 
 	if (!os_strcmp(request, "SWEEP")) {
 		struct wlan_scan_request passive = { 0 };
@@ -966,42 +914,18 @@ int mt76_survey(void *priv, const char *request, char *reply, size_t size,
 		}
 		return os_snprintf(reply, size, "%s\n", status);
 	}
-	if (os_strncmp(request, "PAGE ", 5) || !request[5] ||
-	    strspn(request + 5, "0123456789") != strlen(request + 5))
+	if (os_strncmp(request, "PAGE ", 5))
 		return -1;
-	index = strtoul(request + 5, NULL, 10);
-	if (index > BSS_MAX)
-		return -1;
-	count = wlan_bss_count(drv->wl);
-	end = index + 16 < count ? index + 16 : count;
-	used = os_snprintf(reply, size, "NEXT %zu\n", end < count ? end : 0);
-	for (; index < end; index++) {
-		const struct wlan_bss *b = wlan_bss_get(drv->wl, index);
-		const u8 *ssid;
-		u8 len;
-		char hex[WLAN_MAX_SSID * 2 + 1] = "";
-		int n;
-
-		if (!b || !b->beacon_ies)
-			continue;
-		ssid = ie_find(b->beacon_ies, b->beacon_ies_len, EID_SSID, &len);
-		if (ssid && len <= WLAN_MAX_SSID)
-			wpa_snprintf_hex(hex, sizeof(hex), ssid, len);
-		n = os_snprintf(reply + used, size - used,
-				MACSTR "\t%s\t%u\t%d\t%u\t%llu\n",
-				MAC2STR(b->bssid), hex, b->beacon_channel,
-				b->beacon_signal, b->beacon_rx_freq,
-				(unsigned long long)(now - b->beacon_seen_ms));
-		if (os_snprintf_error(size - used, n))
-			return -1;
-		used += n;
-	}
-	return used;
+	return survey_page(drv->wl, request + 5, drv_now_ms(drv), reply, size);
 }
 
 /* Reported by "wpa_cli status-driver"; the menu bar app reads it. */
 static int drv_status(void *priv, char *buf, size_t buflen)
 {
+	static const char *const txba[] = {
+		[TXBA_IDLE] = "idle", [TXBA_PENDING] = "pending",
+		[TXBA_ACTIVE] = "active", [TXBA_FAILED] = "failed",
+	};
 	struct mt76_drv *drv = priv;
 	struct wlan_status st;
 	u8 mac[ETH_ALEN];
@@ -1020,7 +944,7 @@ static int drv_status(void *priv, char *buf, size_t buflen)
 			  "tx_retries=%llu\ntx_failed=%llu\n"
 			  "rx_packets=%llu\nrx_bytes=%llu\nrx_dropped=%llu\n"
 			  "rx_replays=%llu\nrx_decrypt_errors=%llu\n"
-			  "rx_overflow=%lu\n"
+			  "rx_sw_decrypted=%llu\nrx_overflow=%lu\n"
 			  "tx_probe_requests=%llu\nrx_probe_responses=%llu\n"
 			  "txba_state=%s\naddba_sent=%llu\naddba_accepted=%llu\n"
 			  "addba_refused=%llu\naddba_received=%llu\n"
@@ -1043,10 +967,9 @@ static int drv_status(void *priv, char *buf, size_t buflen)
 			  st.tx_retries, st.tx_failed,
 			  st.rx_packets, st.rx_bytes, st.rx_dropped,
 			  st.rx_replays, st.rx_decrypt_errors,
-			  drv->rx_overflow, st.tx_probe_requests,
-			  st.rx_probe_responses,
-			  st.txba_state == 1 ? "pending" : st.txba_state == 2 ?
-			  "active" : st.txba_state == 3 ? "failed" : "idle",
+			  st.rx_sw_decrypted, rx_queue_overflow(drv->rxq),
+			  st.tx_probe_requests, st.rx_probe_responses,
+			  txba[st.txba_state],
 			  st.addba_sent, st.addba_accepted, st.addba_refused,
 			  st.addba_received, st.addba_declined,
 			  st.delba_received, st.addba_late,
@@ -1100,7 +1023,6 @@ const struct wpa_driver_ops wpa_driver_mt76_ops = {
 	.associate = drv_associate,
 	.deauthenticate = drv_deauthenticate,
 	.set_key = drv_set_key,
-	.send_mlme = drv_send_mlme,
 	.send_action = drv_send_action,
 	.set_supp_port = drv_set_supp_port,
 	.set_operstate = drv_set_operstate,

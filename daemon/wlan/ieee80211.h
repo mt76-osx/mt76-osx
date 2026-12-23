@@ -22,7 +22,6 @@
 
 #define FC0_ASSOC_REQ		0x00
 #define FC0_ASSOC_RESP		0x10
-#define FC0_REASSOC_REQ		0x20
 #define FC0_REASSOC_RESP	0x30
 #define FC0_PROBE_REQ		0x40
 #define FC0_PROBE_RESP		0x50
@@ -62,7 +61,6 @@
 #define EID_SSID		0
 #define EID_SUPP_RATES		1
 #define EID_DS_PARAMS		3
-#define EID_TIM			5
 #define EID_PWR_CAPABILITY	33
 #define EID_SUPPORTED_CHANNELS	36
 #define EID_CHANNEL_SWITCH	37
@@ -72,7 +70,6 @@
 #define EID_EXT_SUPP_RATES	50
 #define EID_HT_OPERATION	61
 #define EID_MMIE		76
-#define EID_EXT_CAPAB		127
 #define EID_VHT_CAP		191
 #define EID_VHT_OPERATION	192
 #define EID_VENDOR		221
@@ -91,11 +88,8 @@
 
 #define STATUS_SUCCESS		0
 #define REASON_UNSPECIFIED	1
-#define REASON_PREV_AUTH_INVALID 2
 #define REASON_LEAVING		3
 #define REASON_INACTIVITY	4
-#define REASON_CLASS2		6
-#define REASON_CLASS3		7
 
 #define ETHERTYPE_IPV4_		0x0800
 #define ETHERTYPE_IPV6_		0x86dd
@@ -149,6 +143,23 @@ static inline bool addr_is_broadcast(const uint8_t *a)
 	return (a[0] & a[1] & a[2] & a[3] & a[4] & a[5]) == 0xff;
 }
 
+static inline int channel_freq(bool is_5g, uint8_t channel)
+{
+	return (is_5g ? 5000 : 2407) + 5 * channel;
+}
+
+/*
+ * Whether protected management frames cover action frames of this category.
+ * The exceptions are public, HT, unprotected WNM, unprotected DMG, VHT and
+ * vendor specific.
+ */
+static inline bool action_is_robust(uint8_t category)
+{
+	return category != ACTION_PUBLIC && category != ACTION_HT &&
+	       category != 11 && category != 15 && category != 21 &&
+	       category != 127;
+}
+
 /*
  * Returns the body of the first element with this id (and its length in *len),
  * or NULL. Truncated elements end the walk.
@@ -185,6 +196,5 @@ static inline const uint8_t *ie_find_vendor(const uint8_t *ies, size_t n,
 }
 
 #define OUI_TYPE_WMM		0x0050f202u
-#define OUI_TYPE_WPA		0x0050f201u
 
 #endif

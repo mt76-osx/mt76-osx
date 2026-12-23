@@ -13,7 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define NETIF_FRAME_MAX	1518
+#define NETIF_FRAME_MAX	1518	/* with a VLAN tag */
 
 /* A frame from the host, to be transmitted. */
 typedef void (*netif_tx_cb)(void *ctx, const uint8_t *frame, size_t len);
@@ -22,7 +22,6 @@ typedef void (*netif_log_cb)(const char *line);
 struct netif;
 
 struct netif_ops {
-	const char *name;
 	void (*destroy)(struct netif *n);
 	/* A descriptor that is readable when host frames wait, or -1. */
 	int (*fd)(struct netif *n);
@@ -47,6 +46,10 @@ struct netif {
 
 struct netif *netif_create(const char *kind, const uint8_t mac[6],
 			   netif_log_cb log, char *err, size_t errlen);
+
+/* Formats a line for a backend's log, which may be NULL. */
+void netif_say(netif_log_cb log, const char *fmt, ...)
+	__attribute__((format(printf, 2, 3)));
 
 struct netif *netif_test_create(const uint8_t mac[6], netif_log_cb log);
 struct netif *netif_feth_create(const uint8_t mac[6], netif_log_cb log,

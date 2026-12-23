@@ -59,7 +59,6 @@ struct wlan_assoc_result {
 	uint8_t bssid[6];
 	int freq;
 	uint16_t status;
-	uint16_t aid;
 	const uint8_t *req_ies;
 	size_t req_ies_len;
 	const uint8_t *resp_ies;
@@ -68,13 +67,18 @@ struct wlan_assoc_result {
 	size_t resp_frame_len;
 	const uint8_t *beacon_ies;
 	size_t beacon_ies_len;
-	bool wmm;
-	struct wlan_wmm_ac wmm_ac[4];	/* indexed by enum mt_ac */
 };
 
 struct wlan_callbacks {
 	uint64_t (*now_ms)(void *ctx);
 	void (*log)(void *ctx, const char *line);
+	/*
+	 * Starts a new receive epoch: transfers that arrive from the adapter
+	 * from now on are handed to wlan_rx() with the returned number, which
+	 * is higher than every earlier one.
+	 */
+	uint32_t (*new_rx_epoch)(void *ctx);
+	/* aborted only if wlan_scan_abort() or a new connection ended it */
 	void (*scan_done)(void *ctx, bool aborted);
 	void (*auth)(void *ctx, const uint8_t *bssid, uint16_t alg,
 		     uint16_t transaction, uint16_t status, const uint8_t *ies,
@@ -113,10 +117,11 @@ enum wlan_key_alg {
 	WLAN_KEY_BIP,		/* BIP-CMAC-128, key indices 4 and 5 */
 };
 
+/* Negotiation of transmit aggregation. */
+enum txba_state { TXBA_IDLE, TXBA_PENDING, TXBA_ACTIVE, TXBA_FAILED };
+
 struct wlan_status {
 	enum wlan_state state;
-	bool scanning;
-	bool authorized;
 	uint8_t bssid[6];
 	uint8_t ssid[WLAN_MAX_SSID];
 	size_t ssid_len;
@@ -140,7 +145,7 @@ struct wlan_status {
 	uint64_t addba_sent, addba_accepted, addba_refused;
 	uint64_t addba_received, addba_declined, delba_received;
 	uint64_t addba_late, addba_unmatched;
-	int txba_state;		/* enum txba_state */
+	enum txba_state txba_state;
 	/* What the access point sends us, and whether it hears our
 	 * management frames. */
 	uint64_t rx_action, rx_mgmt_protected_dropped;
@@ -155,13 +160,21 @@ struct wlan_status {
 wlan *wlan_new(mt_dev *dev, const struct wlan_callbacks *cb, void *ctx);
 void wlan_free(wlan *w);
 
-/* One bulk IN transfer from the adapter. buf is modified. */
-void wlan_rx(wlan *w, uint8_t *buf, size_t len);
+/*
+ * One bulk IN transfer from the adapter, and the receive epoch it arrived in.
+ * buf is modified.
+ */
+void wlan_rx(wlan *w, uint8_t *buf, size_t len, uint32_t epoch);
 /*
  * Runs expired timers. Returns the time (on the now_ms clock) by which it must
  * be called again.
  */
 uint64_t wlan_poll(wlan *w);
+
+/* The radio keeps refusing to change channel and needs a reset. */
+bool wlan_radio_failed(const wlan *w);
+/* The radio is away from the network: keep data frames until it is back. */
+bool wlan_tx_held(const wlan *w);
 
 int wlan_scan(wlan *w, const struct wlan_scan_request *req);
 void wlan_scan_abort(wlan *w);
@@ -189,8 +202,6 @@ int wlan_send_ethernet(wlan *w, const uint8_t *frame, size_t len);
 /* An action frame body, starting with the category. */
 int wlan_send_action(wlan *w, const uint8_t *dst, const uint8_t *body,
 		     size_t len);
-/* A complete management frame built by the caller. */
-int wlan_send_mgmt(wlan *w, const uint8_t *frame, size_t len);
 
 enum wlan_state wlan_get_state(const wlan *w);
 void wlan_get_status(const wlan *w, struct wlan_status *out);

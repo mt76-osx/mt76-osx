@@ -237,9 +237,12 @@ static int reset_device(char *err, size_t errlen)
 	}
 
 	// Wait for the adapter to come back with its interface published.
+	bool back = false;
+
 	for (int i = 0; i < 100; i++) {
 		usleep(50000);
 		dev = find_device(&name);
+		back = dev != 0;
 		if (!dev)
 			continue;
 		io_service_t intf = find_interface0(dev);
@@ -253,10 +256,13 @@ static int reset_device(char *err, size_t errlen)
 				usleep(100000);
 				return 0;
 			}
+		} else if (i >= 60) {
+			// macOS has not configured it; mt_usb_open() will.
+			return 0;
 		}
 	}
 	snprintf(err, errlen, "the adapter did not come back after a USB reset");
-	return -ETIMEDOUT;
+	return back ? -ETIMEDOUT : -ENODEV;
 }
 
 int mt_usb_open(mt_usb **out, char *err, size_t errlen)
@@ -312,7 +318,6 @@ int mt_usb_open(mt_usb **out, char *err, size_t errlen)
 			 registry_number(dev, CFSTR("idProduct")), name);
 		u->queue = dispatch_queue_create("mt76.usb", DISPATCH_QUEUE_SERIAL);
 
-		mt_usb *weak = u;
 		u->interface = [[IOUSBHostInterface alloc]
 			initWithIOService:intf
 			options:IOUSBHostObjectInitOptionsNone
@@ -320,7 +325,7 @@ int mt_usb_open(mt_usb **out, char *err, size_t errlen)
 			error:&e
 			interestHandler:^(IOUSBHostObject *obj, uint32_t type, void *arg) {
 				if (type == kIOMessageServiceIsTerminated)
-					atomic_store(&weak->gone, true);
+					atomic_store(&u->gone, true);
 			}];
 		IOObjectRelease(intf);
 		IOObjectRelease(dev);
@@ -474,14 +479,15 @@ int mt_usb_bulk_out_async(mt_usb *u, int ep, const void *data, int len)
 						   error:&e
 				       completionHandler:^(IOReturn status, NSUInteger n) {
 			(void)buf; // keeps the buffer alive until completion
+			int ret = errno_from_ioreturn(status);
+
 			atomic_fetch_sub(&u->tx_inflight, 1);
-			if (status != kIOReturnSuccess &&
-			    status != kIOReturnAborted) {
-				if (errno_from_ioreturn(status) == -ENODEV)
-					atomic_store(&u->gone, true);
-				else
-					[pipe clearStallWithError:nil];
-			}
+			if (ret == -ENODEV)
+				atomic_store(&u->gone, true);
+			// A timeout does not halt the pipe, and clearing it
+			// would abort the frames queued behind this one.
+			else if (ret && ret != -ECANCELED && ret != -ETIMEDOUT)
+				[pipe clearStallWithError:nil];
 		}];
 		if (!ok) {
 			atomic_fetch_sub(&u->tx_inflight, 1);
@@ -509,17 +515,16 @@ static void rx_submit(mt_usb *u, NSMutableData *buf)
 						      error:&e
 					  completionHandler:^(IOReturn status, NSUInteger n) {
 		atomic_fetch_sub(&u->rx_inflight, 1);
-		if (status == kIOReturnAborted)
-			return;
 		if (status == kIOReturnSuccess) {
 			if (n)
 				u->rx_cb(u->rx_ctx, buf.bytes, n);
 		} else if (errno_from_ioreturn(status) == -ENODEV) {
 			atomic_store(&u->gone, true);
-			return;
-		} else {
+		} else if (status != kIOReturnAborted) {
+			// This aborts all the other transfers, too.
 			[u->in[u->rx_ep] clearStallWithError:nil];
 		}
+		// Does nothing once we are stopping or the adapter is gone.
 		rx_submit(u, buf);
 	}];
 	if (!ok) {

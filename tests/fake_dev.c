@@ -25,18 +25,17 @@ struct fake_tx *fake_dev_pop(mt_dev *d)
 
 bool mt_dev_gone(const mt_dev *d) { return false; }
 void mt_dev_macaddr(const mt_dev *d, uint8_t out[6]) { memcpy(out, d->mac, 6); }
+bool mt_dev_has_vht(const mt_dev *d) { return !d->no_vht; }
 int mt_dev_channel_count(const mt_dev *d) { return NFREQ; }
 
 void mt_dev_channel_info(const mt_dev *d, int i, struct mt_chan_info *c)
 {
 	memset(c, 0, sizeof(*c));
 	c->freq = freqs[i];
-	c->band = c->freq < 3000 ? MT_BAND_2G : MT_BAND_5G;
 	c->number = c->freq < 3000 ? (c->freq - 2407) / 5 :
 				     (c->freq - 5000) / 5;
 	c->radar = c->freq == 5260;
 	c->no_ir = c->radar || c->freq == 2472;
-	c->max_power_dbm = 20;
 }
 
 int mt_dev_find_channel(const mt_dev *d, int freq)
@@ -50,32 +49,30 @@ int mt_dev_find_channel(const mt_dev *d, int freq)
 int mt_dev_set_channel(mt_dev *d, int freq, enum mt_width width, int center,
 		       bool scanning)
 {
+	/* While scanning, the calibration that takes so long is left out. */
+	if (d->clock && !scanning)
+		*d->clock += d->tune_ms;
+	if (d->fail_tunes) {
+		d->fail_tunes--;
+		return -ETIMEDOUT;
+	}
 	d->freq = freq;
 	d->width = width;
 	d->center = center;
-	d->scanning = scanning;
 	return 0;
 }
 
-void mt_dev_scan_done(mt_dev *d) { d->scanning = false; }
+void mt_dev_scan_done(mt_dev *d) {}
 void mt_dev_calibrate(mt_dev *d, int rssi) { d->calibrations++; }
 void mt_dev_mac_check(mt_dev *d) {}
 
-void mt_dev_set_bssid(mt_dev *d, const uint8_t *bssid)
-{
-	if (bssid)
-		memcpy(d->bssid, bssid, 6);
-	else
-		memset(d->bssid, 0, 6);
-}
-
+void mt_dev_set_bssid(mt_dev *d, const uint8_t *bssid) {}
 void mt_dev_set_bss_params(mt_dev *d, bool a, bool b, bool c, uint16_t m) {}
 void mt_dev_set_edca(mt_dev *d, enum mt_ac ac, int a, int b, int c, int t) {}
 
 void mt_dev_sta_add(mt_dev *d, const uint8_t addr[6])
 {
 	d->sta = true;
-	memcpy(d->sta_addr, addr, 6);
 }
 
 void mt_dev_sta_remove(mt_dev *d)

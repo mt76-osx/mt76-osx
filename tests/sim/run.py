@@ -9,6 +9,7 @@ runs only when named: see scripts/test-feth.sh.
 """
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -28,15 +29,15 @@ class Failure(Exception):
 
 
 class Run:
-    def __init__(self, name, ap_lines, sta_lines, sta_global=()):
+    def __init__(self, name, ap_lines, sta_lines, sta_global=(), ssid=SSID):
         self.dir = os.path.join(SIM, 'run', name)
         shutil.rmtree(self.dir, ignore_errors=True)
         os.makedirs(self.dir)
         ap = ['interface=sim0', 'driver=sim', 'ctrl_interface=hctrl',
-              'ssid=' + SSID, 'hw_mode=g', 'channel=1', *ap_lines]
+              'ssid=' + ssid, 'hw_mode=g', 'channel=1', *ap_lines]
         sta = ['ctrl_interface=ctrl', *sta_global]
         if sta_lines is not None:
-            sta += ['network={', '\tssid="%s"' % SSID,
+            sta += ['network={', '\tssid="%s"' % ssid,
                     *['\t' + l for l in sta_lines], '}']
         self.write('ap.conf', ap)
         self.write('sta.conf', sta)
@@ -45,7 +46,6 @@ class Run:
                         ASAN_OPTIONS='abort_on_error=0',
                         UBSAN_OPTIONS='print_stacktrace=1')
         self.procs = {}
-        self.marks = {}
 
     def write(self, name, lines):
         with open(os.path.join(self.dir, name), 'w') as f:
@@ -269,11 +269,14 @@ def scenario_ap_restart():
     return r
 
 
+CTL = [os.path.join(ROOT, 'app', '.build', 'release', 'mt76ctl'),
+       '--ctrl', 'ctrl/mt76']
+
+
 def ctl(run, *args, stdin=None):
     """Runs mt76ctl, the tool a person uses, against the simulated daemon."""
-    tool = os.path.join(ROOT, 'app', '.build', 'release', 'mt76ctl')
-    p = subprocess.run([tool, '--ctrl', 'ctrl/mt76', *args], cwd=run.dir,
-                       input=stdin, capture_output=True, text=True, timeout=90)
+    p = subprocess.run([*CTL, *args], cwd=run.dir, input=stdin,
+                       capture_output=True, text=True, timeout=90)
     return p.returncode, p.stdout + p.stderr
 
 
@@ -288,8 +291,11 @@ def ctl_scenario(name, ap_lines, security):
     code, out = ctl(r, 'scan')
     expect(code == 0 and SSID in out and ' %s ' % security in out, out)
 
-    secret = [] if security == 'Open' else ['--password-stdin']
-    if secret:
+    secret = ['--open'] if security == 'Open' else ['--password-stdin']
+    if security == 'Open':
+        code, out = ctl(r, 'connect', SSID)
+        expect(code != 0 and '--open' in out, out)
+    else:
         code, out = ctl(r, 'connect', SSID, *secret, stdin='not the password\n')
         expect(code != 0 and 'password' in out, out)
         expect(ctl(r, 'saved') == (0, ''), 'kept a network that failed')
@@ -339,6 +345,57 @@ def scenario_ctl_transition():
 
 def scenario_ctl_open():
     return ctl_scenario('ctl_open', [], 'Open')
+
+
+def scenario_ctl_mishaps():
+    """Attempts that fail or are given up must not cost a saved network."""
+    name = 'Bluebird Café'
+    elsewhere = ['network={', '\tssid="elsewhere"', '\tkey_mgmt=NONE', '}']
+    r = Run('ctl_mishaps', WPA2_AP + ['wpa_key_mgmt=WPA-PSK'], None,
+            ['update_config=1', *elsewhere], ssid=name)
+    r.start_ap()
+    time.sleep(0.5)
+    r.start_sta()
+    r.wait('sta', 'Successfully initialized')
+    time.sleep(1)
+
+    def intact():
+        code, out = ctl(r, 'saved')
+        expect(code == 0 and sorted(out.split('\n')) ==
+               ['', name, 'elsewhere'], out)
+        expect('DISABLED' not in r.cli('list_networks'),
+               r.cli('list_networks'))
+        with open(os.path.join(r.dir, 'sta.conf')) as f:
+            text = f.read()
+        expect(text.count('network={') == 2 and 'disabled=1' not in text, text)
+
+    code, out = ctl(r, 'connect', name, '--password-stdin',
+                    stdin=PASSWORD + '\n')
+    expect(code == 0, out)
+    code, out = ctl(r, 'status')
+    expect('network:  ' + name in out, out)
+    intact()
+
+    ctl(r, 'connect', name, '--password-stdin', stdin='short\n')
+    intact()
+    connected = r.count('sta', 'CTRL-EVENT-CONNECTED')
+    code, out = ctl(r, 'connect', name, '--password-stdin',
+                    stdin='not the password\n')
+    expect(code != 0 and 'password' in out, out)
+    intact()
+    # and the daemon goes back to the network that worked
+    r.wait('sta', 'CTRL-EVENT-CONNECTED', times=connected + 1, timeout=40)
+
+    for number in (signal.SIGINT, signal.SIGTERM):
+        p = subprocess.Popen([*CTL, 'connect', 'nowhere', '--hidden',
+                              '--open'], cwd=r.dir, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        time.sleep(1.5)
+        expect('DISABLED' in r.cli('list_networks'), 'not trying to connect')
+        p.send_signal(number)
+        expect(p.wait(10) == 130, 'exit code %s' % p.returncode)
+        intact()
+    return r
 
 
 def sh(*argv):

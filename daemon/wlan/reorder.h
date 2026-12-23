@@ -32,6 +32,8 @@ struct reorder {
 void reorder_start(struct reorder *r, uint16_t ssn, uint16_t size,
 		   reorder_deliver_cb deliver, void *ctx);
 void reorder_stop(struct reorder *r);
+/* Throws away the frames that wait, and goes on with the session. */
+void reorder_discard(struct reorder *r);
 /* Takes a copy of the frame if it has to wait. */
 void reorder_input(struct reorder *r, uint16_t sn, uint8_t *data, size_t len,
 		   uint64_t pn, uint8_t flags, uint64_t now_ms);
