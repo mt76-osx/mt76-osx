@@ -23,13 +23,16 @@ Saved networks and `mt76ctl`:
   `mt76ctl connect` no longer leaves the others turned off.
 - `mt76ctl connect` joins a network without a password only with `--open`, and
   prefers the secured one of several networks with the same name.
+- An open network no longer replaces a saved one that has a password and the
+  same name, in the menu bar app as well.
 - `mt76ctl status` shows names with accents and other scripts correctly.
 
 Installation and service:
 
 - The installer runs only from the very build of the app that asked for it,
   gives installed files no access rights but root's, and refuses to install
-  where others could change what the service reads.
+  where others could change what the service reads. A program marked to run as
+  root inside the app is no longer installed that way.
 - The log no longer goes silent after its first rotation, and only
   administrators can read it.
 - The app dragged to Applications opens at the logins of whoever installed the
