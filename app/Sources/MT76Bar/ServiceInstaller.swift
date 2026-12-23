@@ -85,10 +85,14 @@ final class ServiceInstaller: ObservableObject {
         process.arguments = ["print", "system/\(label)"]
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
+        // Not waitUntilExit(): that runs the main run loop meanwhile, and
+        // SwiftUI aborts the app if it does while the app is being set up.
+        let finished = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in finished.signal() }
         guard (try? process.run()) != nil else { return false }
         let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(),
                           as: UTF8.self)
-        process.waitUntilExit()
+        finished.wait()
         return process.terminationStatus != 0 || text.split(separator: "\n").contains {
             $0.trimmingCharacters(in: .whitespaces) == "state = not running"
         }
