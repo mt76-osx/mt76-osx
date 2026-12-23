@@ -36,10 +36,15 @@ mt76ctl connect "My Network"     # asks for the password
 mt76ctl status
 ```
 
-Either way, the installer puts the programs in `/usr/local/mt76`, `mt76ctl` in
-`/usr/local/bin`, the menu bar app in `/Applications/MT76.app` (started now and
-at every login), and starts a system service (`org.mt76osx.mt76d`) that waits for the adapter and starts at
-every boot. The log is `/var/log/mt76.log`. To remove everything:
+A network without a password has to be asked for with `--open`: anyone can put
+up a network with a name you know.
+
+Either way, the installer puts the programs in `/usr/local/mt76` and `mt76ctl`
+in `/usr/local/bin`, and starts a system service (`org.mt76osx.mt76d`) that
+waits for the adapter and starts at every boot. The menu bar app is
+`/Applications/MT76.app`. Dragged there, it opens at your own logins (see
+System Settings, Login Items); installed from Terminal, at everybody's. The log
+is `/var/log/mt76.log`, which administrators can read. To remove everything:
 `sudo /usr/local/mt76/share/mt76/uninstall.sh` (add `--purge` to delete saved
 networks too).
 
@@ -59,7 +64,8 @@ AWUS036ACM or similar).
 | Join a WPA2 network on 5 GHz at 80 MHz: handshake, hardware CCMP, DHCP, 20 of 20 pings | **works on hardware** |
 | Disconnect and rejoin that network, five times in a row | **works on hardware** |
 | Back-to-back sessions without replugging | **works on hardware** |
-| WPA3-SAE, WPA2-SHA256, open networks; PMF; rekeying; access point restarts | work against real `hostapd` **on a simulated radio** only |
+| Join a WPA3 (SAE) network on 5 GHz at 80 MHz | **works on hardware** (one access point) |
+| WPA2-SHA256, open networks; PMF; rekeying; access point restarts | work against real `hostapd` **on a simulated radio** only |
 | Joining on 2.4 GHz | **not yet tested on hardware** |
 | `mt76ctl` | works on hardware |
 | Menu bar app | works against the daemon on a simulated radio |
@@ -121,6 +127,9 @@ Homebrew's OpenSSL only runs on the macOS it was built for, so
 `scripts/package.sh` first builds OpenSSL for macOS 14 (`scripts/build-openssl.sh`,
 a pinned and checksummed release) and links against that.
 
+To build the driver without network access, start from a release's source
+bundle: its README has the commands.
+
 ## Releases
 
 `.github/workflows/ci.yml` builds, tests, packs and test-installs every push.
@@ -133,8 +142,9 @@ git push origin main:release/0.1.0
 
 `.github/workflows/release.yml` then builds from scratch, signs everything with
 a Developer ID and the hardened runtime, notarizes and staples the app and the
-disk image, runs the tests, attests the files' provenance and puts them on a
-draft GitHub release with a source bundle. Publish the draft to ship it.
+disk image, runs the same tests as every push, attests the files' provenance
+and puts them on a draft GitHub release with a source bundle. Publish the draft
+to ship it.
 Check a download with `gh attestation verify mt76-osx-latest.dmg -R mt76-osx/mt76-osx`.
 
 `scripts/package.sh` does the same locally: with `MACOS_SIGNING_IDENTITY` and an
@@ -177,7 +187,9 @@ app/.build/release/mt76ctl status        # shows the interface, e.g. feth0
 
 `mt76ctl status` and `build/mt76cli -p /var/run/mt76 -i mt76 status driver`
 show counters; `host_queue_dropped` counts frames macOS sent faster than the
-radio could take them.
+radio could take them. For programs that chart the networks in range,
+`build/mt76cli -p /var/run/mt76 -i mt76 raw MT76_SURVEY PAGE 0` returns every
+beacon heard, page by page (the format is in `daemon/wpa/survey.h`).
 
 macOS runs DHCP on the `feth` interface. While another network is active, it
 normally stays the default route; to try only the adapter, use for example
@@ -187,6 +199,7 @@ the primary route once Wi-Fi and Ethernet are off has not been tested.
 `open build/MT76.app` gives the same controls in the menu bar.
 
 The script restarts the daemon after the adapter is replugged or the Mac wakes.
+`MT76_FIRMWARE_DIR` names another folder with the adapter's firmware.
 Networks you join are saved in `/usr/local/etc/mt76/wpa_supplicant.conf`
 (as root) or `~/Library/Application Support/MT76/` (otherwise). **The file
 contains your passwords** and is readable only by its owner. As root, any
@@ -215,8 +228,8 @@ device, and exchanges frames with the daemon through two rings in shared
 memory (`dext/Shared/mt76_dext_abi.h`).
 
 ```sh
-cd dext && xcodegen
-xcodebuild -project MT76.xcodeproj -scheme MT76 CODE_SIGNING_ALLOWED=NO build
+make dext-project        # needs xcodegen; takes the version from VERSION
+cd dext && xcodebuild -project MT76.xcodeproj -scheme MT76 CODE_SIGNING_ALLOWED=NO build
 ```
 
 That checks that it compiles. To **load** it, macOS requires a signature with
@@ -238,8 +251,9 @@ or inject the interface's traffic. Replace that before using it for real.
 ## Tests
 
 ```sh
-make test       # 802.11 layer, crypto, shared rings; with sanitizers
-make simtest    # the daemon against hostapd on a simulated radio (12 scenarios)
+make -j4 test   # 802.11 layer, crypto, frame formats, queues; with sanitizers
+make simtest    # the daemon against hostapd on a simulated radio (13 scenarios)
+tests/check-install.sh   # installs the archive in dist/ into a temporary folder
 ```
 
 `make test` includes published CCMP and CMAC test vectors and a fuzz test of

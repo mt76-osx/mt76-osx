@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.1.2
+
+Connections:
+
+- Downloads no longer stall when the access point changes the encryption key.
+- Traffic sent while the adapter scans other channels waits instead of getting
+  lost.
+- Uploads no longer get stuck at the slowest rate after a bad moment.
+- One failed channel change no longer leaves Wi-Fi stuck. After several in a
+  row the driver restarts and resets the adapter.
+- A USB receive error no longer slows the adapter down until it is replugged.
+- An adapter that macOS has not configured is set up instead of refused.
+- The capabilities announced to access points match the Linux driver's.
+- WPA3 is now tested on a real access point, no longer only on a simulated
+  radio.
+- An interface that a crashed driver left behind is removed at the next start.
+
+Saved networks and `mt76ctl`:
+
+- A mistyped password no longer erases the saved network, and Ctrl-C during
+  `mt76ctl connect` no longer leaves the others turned off.
+- `mt76ctl connect` joins a network without a password only with `--open`, and
+  prefers the secured one of several networks with the same name.
+- `mt76ctl status` shows names with accents and other scripts correctly.
+
+Installation and service:
+
+- The installer runs only from the very build of the app that asked for it,
+  gives installed files no access rights but root's, and refuses to install
+  where others could change what the service reads.
+- The log no longer goes silent after its first rotation, and only
+  administrators can read it.
+- The app dragged to Applications opens at the logins of whoever installed the
+  driver, no longer at everybody's.
+- The menu bar app says when the adapter does not respond, instead of asking to
+  plug it in.
+
 ## 0.1.1
 
 - Fixes installing from the downloaded disk image: the driver service did not
