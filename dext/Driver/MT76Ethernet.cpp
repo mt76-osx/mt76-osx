@@ -81,6 +81,8 @@ struct MT76Ethernet_IVars {
 	IOBufferMemoryDescriptor *ringMemory;
 	mt76_shared *shared;
 	Waiter waiter;
+	/* The daemon's connection: compared only, never dereferenced. */
+	const IOUserClient *owner;
 
 	IOUserNetworkPacketBufferPool *pool;
 	IOUserNetworkTxSubmissionQueue *txSubmission;
@@ -195,14 +197,19 @@ bool MT76Ethernet::init()
 	return ivars->lock != nullptr;
 }
 
+void MT76Ethernet::ReleaseQueues()
+{
+	OSSafeReleaseNULL(ivars->txSubmission);
+	OSSafeReleaseNULL(ivars->txCompletion);
+	OSSafeReleaseNULL(ivars->rxSubmission);
+	OSSafeReleaseNULL(ivars->rxCompletion);
+	OSSafeReleaseNULL(ivars->pool);
+}
+
 void MT76Ethernet::free()
 {
 	if (ivars) {
-		OSSafeReleaseNULL(ivars->txSubmission);
-		OSSafeReleaseNULL(ivars->txCompletion);
-		OSSafeReleaseNULL(ivars->rxSubmission);
-		OSSafeReleaseNULL(ivars->rxCompletion);
-		OSSafeReleaseNULL(ivars->pool);
+		ReleaseQueues();
 		ivars->waiter.release();
 		OSSafeReleaseNULL(ivars->ringMemory);
 		if (ivars->lock)
@@ -242,7 +249,7 @@ kern_return_t IMPL(MT76Ethernet, Start)
 
 kern_return_t IMPL(MT76Ethernet, Stop)
 {
-	ClientClosed();
+	ClientClosed(nullptr);
 	return Stop(provider, SUPERDISPATCH);
 }
 
@@ -264,14 +271,20 @@ kern_return_t IMPL(MT76Ethernet, NewUserClient)
 	return kIOReturnSuccess;
 }
 
-kern_return_t MT76Ethernet::CreateInterface(const uint8_t *mac)
+kern_return_t MT76Ethernet::CreateInterface(IOUserClient *client,
+	const uint8_t *mac)
 {
 	IOUserNetworkPacketBufferPoolOptions options = {};
 	kern_return_t ret;
 
-	if (ivars->registered)	/* a restarted daemon, same adapter */
-		return memcmp(ivars->mac, mac, 6) ? kIOReturnExclusiveAccess :
-						    kIOReturnSuccess;
+	if (ivars->registered) {	/* a restarted daemon, same adapter */
+		if (memcmp(ivars->mac, mac, 6))
+			return kIOReturnExclusiveAccess;
+		IOLockLock(ivars->lock);
+		ivars->owner = client;
+		IOLockUnlock(ivars->lock);
+		return kIOReturnSuccess;
+	}
 	memcpy(ivars->mac, mac, 6);
 
 	options.packetCount = kPacketCount;
@@ -300,6 +313,7 @@ kern_return_t MT76Ethernet::CreateInterface(const uint8_t *mac)
 	if (!ivars->txSubmission || !ivars->txCompletion ||
 	    !ivars->rxSubmission || !ivars->rxCompletion) {
 		LOG("cannot create the packet queues");
+		ReleaseQueues();
 		return kIOReturnNoMemory;
 	}
 
@@ -311,12 +325,18 @@ kern_return_t MT76Ethernet::CreateInterface(const uint8_t *mac)
 
 	memcpy(address.octet, mac, sizeof(address.octet));
 	ret = reportLinkStatus(kIOUserNetworkLinkStatusInactive, kMedia);
+	if (ret != kIOReturnSuccess)
+		LOG("cannot report the link as down: 0x%x", ret);
 	ret = registerEthernetInterface(address, queues, 4, ivars->pool,
 					ivars->pool);
 	if (ret != kIOReturnSuccess) {
 		LOG("cannot register the interface: 0x%x", ret);
+		ReleaseQueues();
 		return ret;
 	}
+	IOLockLock(ivars->lock);
+	ivars->owner = client;
+	IOLockUnlock(ivars->lock);
 	ivars->registered = true;
 	LOG("Ethernet interface registered");
 	return kIOReturnSuccess;
@@ -343,6 +363,7 @@ kern_return_t MT76Ethernet::ArmTransmit(IOUserClient *client,
 	completion->retain();
 	IOLockLock(ivars->lock);
 	Waiter old = ivars->waiter.take();
+	ivars->owner = client;
 	ivars->waiter = Waiter{client, completion};
 	Waiter ready = readyWaiterLocked(ivars);
 	IOLockUnlock(ivars->lock);
@@ -395,9 +416,15 @@ kern_return_t MT76Ethernet::CopyRings(IOMemoryDescriptor **memory)
 	return kIOReturnSuccess;
 }
 
-void MT76Ethernet::ClientClosed()
+void MT76Ethernet::ClientClosed(IOUserClient *client)
 {
 	IOLockLock(ivars->lock);
+	if (client && client != ivars->owner) {
+		/* An earlier daemon's connection, or somebody passing by. */
+		IOLockUnlock(ivars->lock);
+		return;
+	}
+	ivars->owner = nullptr;
 	Waiter old = ivars->waiter.take();
 	IOLockUnlock(ivars->lock);
 	old.release();

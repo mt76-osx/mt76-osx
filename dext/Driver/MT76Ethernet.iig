@@ -22,13 +22,16 @@ public:
 		IOUserClient **userClient) override;
 
 	/* The user client's requests */
-	kern_return_t CreateInterface(const uint8_t *mac) LOCALONLY;
+	kern_return_t CreateInterface(IOUserClient *client,
+		const uint8_t *mac) LOCALONLY;
 	kern_return_t SetLink(bool up) LOCALONLY;
 	kern_return_t ArmTransmit(IOUserClient *client,
 		OSAction *completion) LOCALONLY;
 	kern_return_t ReceiveKick() LOCALONLY;
 	kern_return_t CopyRings(IOMemoryDescriptor **memory) LOCALONLY;
-	void ClientClosed() LOCALONLY;
+	/* Ignored unless it is the client that runs the interface. */
+	void ClientClosed(IOUserClient *client) LOCALONLY;
+	void ReleaseQueues() LOCALONLY;
 
 	/* Network stack requests */
 	virtual IOReturn setInterfaceEnable(bool enable) override LOCALONLY;

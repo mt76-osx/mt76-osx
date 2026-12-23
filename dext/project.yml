@@ -1,5 +1,5 @@
 # The driver extension and the menu bar app that installs it.
-#   xcodegen && xcodebuild -scheme MT76 build
+# "make dext-project" generates the Xcode project, with the version in VERSION.
 name: MT76
 options:
   createIntermediateGroups: true
@@ -7,8 +7,9 @@ settings:
   base:
     # Change this to an identifier prefix your developer team can register.
     MT76_BUNDLE_PREFIX: org.mt76osx
-    MARKETING_VERSION: "0.1"
-    CURRENT_PROJECT_VERSION: "1"
+    # macOS replaces an installed extension only by one with another version.
+    MARKETING_VERSION: ${MT76_VERSION}
+    CURRENT_PROJECT_VERSION: ${MT76_VERSION}
     CODE_SIGN_STYLE: Automatic
 packages:
   MT76Package:
@@ -38,7 +39,7 @@ targets:
   MT76:
     type: application
     platform: macOS
-    deploymentTarget: "14.0"
+    deploymentTarget: "15.0"    # the first with DriverKit 24
     sources:
       - path: ../app/Sources/MT76Bar
     settings:

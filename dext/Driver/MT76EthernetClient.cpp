@@ -40,7 +40,7 @@ kern_return_t IMPL(MT76EthernetClient, Stop)
 {
 	if (ivars->driver) {
 		/* The daemon is gone, so the link is too. */
-		ivars->driver->ClientClosed();
+		ivars->driver->ClientClosed(this);
 		ivars->driver = nullptr;
 	}
 	return Stop(provider, SUPERDISPATCH);
@@ -58,7 +58,7 @@ kern_return_t MT76EthernetClient::ExternalMethod(uint64_t selector,
 		if (!a->structureInput ||
 		    a->structureInput->getLength() != 6)
 			return kIOReturnBadArgument;
-		return ivars->driver->CreateInterface(
+		return ivars->driver->CreateInterface(this,
 			static_cast<const uint8_t *>(
 				a->structureInput->getBytesNoCopy()));
 	}

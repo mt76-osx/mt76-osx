@@ -28,7 +28,6 @@ enum mt76_selector {
 	kMT76SelectorArmTransmit,
 	/* The daemon added frames to to_host. */
 	kMT76SelectorKickReceive,
-	kMT76SelectorCount
 };
 
 #define MT76_MEMORY_RINGS	0u	/* IOConnectMapMemory64 type */
