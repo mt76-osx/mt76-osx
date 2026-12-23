@@ -386,6 +386,11 @@ def scenario_ctl_mishaps():
     # and the daemon goes back to the network that worked
     r.wait('sta', 'CTRL-EVENT-CONNECTED', times=connected + 1, timeout=40)
 
+    # Anyone can put up an open network with the same name.
+    code, out = ctl(r, 'connect', name, '--hidden', '--open')
+    expect(code != 0 and 'forget' in out, out)
+    intact()
+
     for number in (signal.SIGINT, signal.SIGTERM):
         p = subprocess.Popen([*CTL, 'connect', 'nowhere', '--hidden',
                               '--open'], cwd=r.dir, stdout=subprocess.DEVNULL,

@@ -272,6 +272,11 @@ public final class Client {
         return !matching.isEmpty
     }
 
+    private func hasPassword(_ network: SavedNetwork) throws -> Bool {
+        try control.request("GET_NETWORK \(network.id) key_mgmt")
+            .trimmingCharacters(in: .whitespacesAndNewlines) != "NONE"
+    }
+
     private func remove(_ networks: [SavedNetwork]) throws {
         for network in networks {
             try control.command("REMOVE_NETWORK \(network.id)")
@@ -352,6 +357,12 @@ public final class Client {
             if let problem = Self.problem(withPassword: password) { throw ControlError(problem) }
         }
         let previous = try savedNetworks().filter { $0.ssid == ssid }
+        // Anyone can put up an open network with this name. Joining it must
+        // not replace the one with a password.
+        if security == .open, try previous.contains(where: hasPassword) {
+            throw ControlError("this network has no password, but the one saved under its name "
+                + "has: someone else may have put it up. To join it anyway, forget the saved one")
+        }
         guard let id = Int(try control.request("ADD_NETWORK")
             .trimmingCharacters(in: .whitespacesAndNewlines)) else {
             throw ControlError("the daemon cannot add a network")
