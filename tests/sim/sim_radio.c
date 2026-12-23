@@ -277,6 +277,10 @@ int mt_dev_parse_rx(mt_dev *d, uint8_t *buf, size_t len, struct mt_rx_info *out)
 	idx = buf[hdrlen + 3] >> 6;
 	k = (buf[4] & 1) ? &d->group[idx] : &d->pair;
 	if (!k->set || k->cipher != MT_CIPHER_CCMP) {
+		/* A broadcast on its way while the station connects or leaves
+		 * is nothing odd. There is no pairwise key then either. */
+		if ((buf[4] & 1) && !d->pair.set)
+			return 0;
 		fprintf(stderr, "sim: protected frame, no key %d (%s, seq %u)\n", idx,
 			(buf[4] & 1) ? "group" : "pairwise",
 			(unsigned)((buf[22] | buf[23] << 8) >> 4));
