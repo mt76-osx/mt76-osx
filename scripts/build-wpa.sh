@@ -43,7 +43,7 @@ else
 		git clone --quiet "$HOSTAP_REPO" "$SRC"
 	fi
 	git -C "$SRC" cat-file -e "$HOSTAP_COMMIT^{commit}" 2>/dev/null ||
-		git -C "$SRC" fetch --quiet --tags origin	# releases are not on main
+		git -C "$SRC" fetch --quiet --tags "$HOSTAP_REPO"	# releases are not on main
 	git -C "$SRC" checkout --quiet --force "$HOSTAP_COMMIT"
 fi
 
