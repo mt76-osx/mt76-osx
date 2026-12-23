@@ -16,8 +16,8 @@ OUT="${MT76_OUT:-$BUILD}"
 SRC="$OUT/hostap"
 LIB="${MT76_LIB:-$BUILD/libmt76sta.a}"
 HOSTAP_REPO="${HOSTAP_REPO:-https://git.w1.fi/hostap.git}"
-# A hostap master snapshot with the security fixes made after the 2.11 release.
-HOSTAP_COMMIT=0ddd2aa450b1d6ca226e7d6eb18cd78a427b218d
+# hostap_2_12_2. Releases get security fixes; see https://w1.fi/security/.
+HOSTAP_COMMIT=d83271ea6a6346d2879c3cc31d18ae7f35695992
 
 OPENSSL="${OPENSSL_PREFIX:-$(brew --prefix openssl@3 2>/dev/null || true)}"
 if [ ! -f "$OPENSSL/lib/libcrypto.a" ]; then
@@ -43,7 +43,7 @@ else
 		git clone --quiet "$HOSTAP_REPO" "$SRC"
 	fi
 	git -C "$SRC" cat-file -e "$HOSTAP_COMMIT^{commit}" 2>/dev/null ||
-		git -C "$SRC" fetch --quiet origin
+		git -C "$SRC" fetch --quiet --tags origin	# releases are not on main
 	git -C "$SRC" checkout --quiet --force "$HOSTAP_COMMIT"
 fi
 

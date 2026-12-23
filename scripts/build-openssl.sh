@@ -5,8 +5,8 @@
 # Then build with: OPENSSL_PREFIX="$PWD/build/openssl" make daemon
 set -euo pipefail
 
-VERSION=3.5.9
-SHA256=603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
+VERSION=3.5.10
+SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 URL="https://github.com/openssl/openssl/releases/download/openssl-$VERSION/openssl-$VERSION.tar.gz"
 
 # The daemon runs as root and needs no configuration. OpenSSL would otherwise
