@@ -54,11 +54,28 @@ grep -q '^/usr/local/mt76/ssl$' "$stage/strings" ||
 	fail "mt76wland looks for the OpenSSL configuration somewhere else"
 
 if [ "${1:-}" = --launch ]; then
-	"$stage/root/Applications/MT76.app/Contents/MacOS/MT76" &
-	app=$!
-	sleep 3
-	kill -0 "$app" 2>/dev/null || fail "the menu bar app does not start"
-	kill "$app"
+	# Only next to a driver of its own version does the app ask launchd about
+	# the service. A CI machine has none, so make it look installed there.
+	installed=/usr/local/mt76/share/mt76/VERSION
+	if [ -n "${CI:-}" ] && [ ! -e "$installed" ]; then
+		sudo mkdir -p "$(dirname "$installed")"
+		sudo cp "$ROOT/VERSION" "$installed"
+	fi
+	cmp -s "$ROOT/VERSION" "$installed" ||
+		echo "note: the installed driver is another version, so this skips a part"
+	for _ in 1 2 3; do
+		# These settings hold for this run only. Otherwise it would offer
+		# to update the driver, and note that in the settings of whoever
+		# runs this, whose own app then no longer offers it.
+		"$stage/root/Applications/MT76.app/Contents/MacOS/MT76" \
+			-driverUpdateOfferedFor "$(cat "$ROOT/VERSION")" \
+			-SUEnableAutomaticChecks NO &
+		app=$!
+		sleep 3
+		kill -0 "$app" 2>/dev/null || fail "the menu bar app does not start"
+		kill "$app"
+		wait "$app" 2>/dev/null || true
+	done
 	echo "the menu bar app starts"
 fi
 "$ROOT/tests/check-names.sh"
