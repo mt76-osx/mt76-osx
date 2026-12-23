@@ -56,7 +56,9 @@ sign() {
 		codesign --force --sign "$IDENTITY" ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} \
 			--options runtime --timestamp "$@"
 	else
-		codesign --force --sign - --options runtime "$@"
+		# No hardened runtime: it refuses libraries of another team, and
+		# without an identity not even Sparkle and the app share one.
+		codesign --force --sign - "$@"
 	fi
 }
 
@@ -71,6 +73,17 @@ fi
 for f in build/mt76wland build/mt76cli app/.build/release/mt76ctl build/MT76.app; do
 	[ -e "$f" ] || { echo "missing $f: build first" >&2; exit 1; }
 done
+# build/ may be older than VERSION, or made by a plain "make".
+built="$(plutil -extract CFBundleShortVersionString raw build/MT76.app/Contents/Info.plist)"
+if [ "$built" != "$VERSION" ]; then
+	echo "build/MT76.app is version $built, not $VERSION: run scripts/build-app.sh" >&2
+	exit 1
+fi
+if [ "$(cat build/mt76wland.openssl 2>/dev/null)" != "$ROOT/build/openssl" ]; then
+	echo "build/mt76wland does not use the OpenSSL for macOS 14 in build/openssl:" \
+		"run scripts/package.sh without --no-build" >&2
+	exit 1
+fi
 
 say "Stage $NAME"
 rm -rf "$DIST"
@@ -85,11 +98,11 @@ install -m 755 app/.build/release/mt76ctl "$P/bin/mt76ctl"
 install -m 755 scripts/mt76-up.sh "$P/bin/mt76-up"
 install -m 644 firmware/*.bin firmware/UPSTREAM_COMMIT "$P/share/mt76/firmware/"
 install -m 644 packaging/org.mt76osx.mt76d.plist packaging/org.mt76osx.menubar.plist \
-	packaging/mt76.newsyslog.conf "$P/share/mt76/"
+	"$P/share/mt76/"
 install -m 755 scripts/uninstall.sh "$P/share/mt76/uninstall.sh"
 echo "$VERSION" > "$P/share/mt76/VERSION"
 cp -R LICENSE LICENSES README.md "$P/share/mt76/"
-install -m 755 scripts/install.sh scripts/uninstall.sh "$DRIVER/"
+install -m 755 scripts/install.sh "$DRIVER/"
 
 say "Sign (${IDENTITY:-ad hoc})"
 # Inside out: the programs first, then the app that seals them.

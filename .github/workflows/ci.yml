@@ -28,13 +28,15 @@ jobs:
         with:
           path: |
             build/openssl
+            build/downloads
             build/hostap
-          key: deps-${{ runner.os }}-${{ hashFiles('scripts/build-openssl.sh', 'scripts/build-wpa.sh') }}
+          key: deps-${{ runner.os }}-${{ hashFiles('scripts/build-openssl.sh', 'scripts/build-wpa.sh', 'scripts/fetch-sparkle.sh') }}
 
       - name: Lint shell scripts
         run: |
           brew list shellcheck >/dev/null 2>&1 || brew install shellcheck
-          shellcheck -S warning scripts/*.sh tests/sim/build.sh
+          shellcheck -S warning scripts/*.sh tests/*.sh tests/sim/build.sh
+          tests/check-names.sh
 
       - name: OpenSSL for macOS 14
         run: scripts/build-openssl.sh
@@ -45,7 +47,7 @@ jobs:
           scripts/build-app.sh
 
       - name: Unit and station tests
-        run: make test
+        run: make -j4 test
 
       - name: wpa_supplicant against hostapd on a simulated radio
         run: OPENSSL_PREFIX="$PWD/build/openssl" make simtest
@@ -54,29 +56,7 @@ jobs:
         run: scripts/package.sh --no-build
 
       - name: Install into a staging folder
-        run: |
-          stage="$RUNNER_TEMP/stage"
-          mkdir -p "$stage/unpack"
-          tar -C "$stage/unpack" -xzf dist/mt76-osx-macos-arm64.tar.gz
-          installer="$(echo "$stage"/unpack/mt76-osx-*/install.sh)"
-          # As a browser download leaves them: launchd refuses quarantined plists.
-          xattr -w -r com.apple.quarantine "0083;00000000;Safari;" "$stage/unpack"
-          DESTDIR="$stage/root" "$installer"
-          if xattr -r "$stage/root" | grep com.apple.quarantine; then
-            echo "::error::installed files are still quarantined"
-            exit 1
-          fi
-          test -x "$stage/root/usr/local/mt76/libexec/mt76wland"
-          test -f "$stage/root/usr/local/mt76/share/mt76/firmware/mt7662.bin"
-          plutil -lint "$stage/root/Library/LaunchDaemons/org.mt76osx.mt76d.plist" \
-            "$stage/root/Library/LaunchAgents/org.mt76osx.menubar.plist"
-          "$stage/root/usr/local/mt76/bin/mt76ctl" --help >/dev/null
-          codesign --verify "$stage/root/Applications/MT76.app"
-          for b in libexec/mt76wland libexec/mt76cli bin/mt76ctl; do
-            minos="$(vtool -show-build "$stage/root/usr/local/mt76/$b" | awk '/minos/ {print $2; exit}')"
-            echo "$b: macOS $minos or later"
-            [ "$minos" = 14.0 ]
-          done
+        run: tests/check-install.sh --launch
 
       - uses: actions/upload-artifact@v7
         with:

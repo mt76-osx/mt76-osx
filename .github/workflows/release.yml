@@ -20,7 +20,7 @@
 #             APPLE_API_ISSUER                            for notarytool
 #             SPARKLE_PRIVATE_KEY                         Ed25519 key that signs the
 #                                                         update feed (appcast.xml)
-#   variables MACOS_SIGNING_IDENTITY, APPLE_TEAM_ID
+#   variables MACOS_SIGNING_IDENTITY
 name: Release
 
 on:
@@ -55,14 +55,7 @@ jobs:
 
       - name: Release notes from CHANGELOG.md
         run: |
-          awk -v v="$VERSION" '
-            $0 ~ "^## " { if (found) exit; if ($2 == v) { found = 1; next } }
-            found { print }
-          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
-          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
-            echo "::error::CHANGELOG.md has no section for $VERSION"
-            exit 1
-          fi
+          scripts/release-notes.sh "$VERSION" > "$RUNNER_TEMP/notes.md"
           cat >> "$RUNNER_TEMP/notes.md" <<'EOF'
 
           ### Install
@@ -128,8 +121,15 @@ jobs:
           scripts/source-bundle.sh
           test -f "dist/mt76-osx-$VERSION.dmg"
 
-      - name: Tests
-        run: make test
+      # The same checks as in ci.yml, on what this release ships.
+      - name: Unit and station tests
+        run: make -j4 test
+
+      - name: wpa_supplicant against hostapd on a simulated radio
+        run: OPENSSL_PREFIX="$PWD/build/openssl" make simtest
+
+      - name: Install into a staging folder
+        run: tests/check-install.sh --launch
 
       # A signed statement in Sigstore's public log binding these bytes to
       # this workflow, repository and commit.

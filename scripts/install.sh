@@ -12,10 +12,13 @@
 # the service without touching the app.
 #
 # Files: /usr/local/mt76 (programs and firmware), /usr/local/bin/mt76ctl,
-# /Library/LaunchDaemons/org.mt76osx.mt76d.plist, /etc/newsyslog.d/mt76.conf,
-# /Applications/MT76.app and /Library/LaunchAgents/org.mt76osx.menubar.plist
-# (the menu bar app at every login). Saved networks go to /usr/local/etc/mt76.
+# /Library/LaunchDaemons/org.mt76osx.mt76d.plist, /Applications/MT76.app and
+# /Library/LaunchAgents/org.mt76osx.menubar.plist (the menu bar app at every
+# login). Saved networks go to /usr/local/etc/mt76, the log to
+# /var/log/mt76.log.
 set -euo pipefail
+# Runs as root: nobody else gets to choose the programs.
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PREFIX=/usr/local/mt76
@@ -24,14 +27,12 @@ AGENT=org.mt76osx.menubar
 DESTDIR="${DESTDIR:-}"
 start=1
 from_app=0
-app_arg=""
 
 for arg in "$@"; do
 	case "$arg" in
 	--no-start) start=0 ;;
 	--from-app) from_app=1 ;;
-	--app=*) app_arg="${arg#--app=}" ;;
-	-h | --help) sed -n '3,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	-h | --help) sed -n '3,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	*) echo "unknown option: $arg (see --help)" >&2; exit 64 ;;
 	esac
 done
@@ -43,13 +44,9 @@ fail() { echo "install: $*" >&2; exit 1; }
 if [ "$from_app" = 1 ]; then
 	PAYLOAD="$HERE/payload"
 	APP_SRC=""
-	# The app's own location: given by the app, which runs a checked copy of
-	# itself from a temporary folder; otherwise Contents/Resources/driver -> app.
-	app_dir="${app_arg:-$(cd "$HERE/../../.." && pwd)}"
 else
 	PAYLOAD="$HERE/MT76.app/Contents/Resources/driver/payload"
 	APP_SRC="$HERE/MT76.app"
-	app_dir=/Applications/MT76.app
 fi
 [ -d "$PAYLOAD" ] || fail "run this from an unpacked release ($PAYLOAD is missing)"
 if [ -z "$DESTDIR" ]; then
@@ -57,12 +54,16 @@ if [ -z "$DESTDIR" ]; then
 	[ "$(uname -m)" = arm64 ] || fail "this release is built for Apple silicon Macs"
 	major="$(sw_vers -productVersion | cut -d. -f1)"
 	[ "$major" -ge 14 ] || fail "macOS 14 or later is required"
-	# The service runs as root, so nothing it runs may be writable by others.
-	read -r owner mode < <(stat -f '%Su %Lp' /usr/local)
-	if [ "$owner" != root ] || [ $((8#$mode & 8#022)) != 0 ]; then
-		fail "/usr/local must belong to root and be writable only by root" \
-			"(it is $owner, mode $mode)"
-	fi
+	# The service runs as root, so nothing it runs or reads may be writable by
+	# others. Homebrew on Intel Macs gave some of these folders to the user.
+	for path in /usr/local /usr/local/etc /usr/local/etc/mt76; do
+		[ -e "$path" ] || continue
+		read -r owner mode < <(stat -L -f '%Su %Lp' "$path")
+		if [ "$owner" != root ] || [ $((8#$mode & 8#022)) != 0 ]; then
+			fail "$path must belong to root and be writable only by root" \
+				"(it is $owner, mode $mode)"
+		fi
+	done
 fi
 
 dest() { echo "$DESTDIR$1"; }
@@ -72,6 +73,8 @@ owned() {
 	xattr -dr com.apple.quarantine "$@" 2>/dev/null || true
 	# Installed files belong to root; a staging copy keeps its owner.
 	[ -z "$DESTDIR" ] && chown -R root:wheel "$@"
+	# Access control lists come along with a copy, and count besides the mode.
+	chmod -R -N "$@"
 	chmod -R go-w "$@"
 }
 
@@ -93,24 +96,26 @@ fi
 
 echo "installing to $(dest $PREFIX)"
 mkdir -p "$(dest /usr/local)"
-rm -rf "$(dest $PREFIX).new"
-ditto "$PAYLOAD" "$(dest $PREFIX).new"
-owned "$(dest $PREFIX).new"
-chmod 755 "$(dest $PREFIX).new"
-rm -rf "$(dest $PREFIX).old"
+rm -rf "$(dest $PREFIX).new" "$(dest $PREFIX).old"
+# ditto copies files with their owner. Until they are root's, a folder around
+# them keeps that owner out.
+mkdir -m 700 "$(dest $PREFIX).new"
+ditto "$PAYLOAD" "$(dest $PREFIX).new/files"
+owned "$(dest $PREFIX).new/files"
+chmod 755 "$(dest $PREFIX).new/files"
 [ -e "$(dest $PREFIX)" ] && mv "$(dest $PREFIX)" "$(dest $PREFIX).old"
-mv "$(dest $PREFIX).new" "$(dest $PREFIX)"
-rm -rf "$(dest $PREFIX).old"
+mv "$(dest $PREFIX).new/files" "$(dest $PREFIX)"
+rm -rf "$(dest $PREFIX).new" "$(dest $PREFIX).old"
 
 mkdir -p "$(dest /usr/local/bin)"
 ln -sfn "$PREFIX/bin/mt76ctl" "$(dest /usr/local/bin/mt76ctl)"
 
-mkdir -p "$(dest /Library/LaunchDaemons)" "$(dest /etc/newsyslog.d)"
+mkdir -p "$(dest /Library/LaunchDaemons)"
 install -m 644 "$PAYLOAD/share/mt76/$LABEL.plist" \
 	"$(dest /Library/LaunchDaemons/$LABEL.plist)"
-install -m 644 "$PAYLOAD/share/mt76/mt76.newsyslog.conf" \
-	"$(dest /etc/newsyslog.d/mt76.conf)"
-owned "$(dest /Library/LaunchDaemons/$LABEL.plist)" "$(dest /etc/newsyslog.d/mt76.conf)"
+owned "$(dest /Library/LaunchDaemons/$LABEL.plist)"
+# Up to 0.1.1 the log was rotated by the system, which silenced the service.
+rm -f "$(dest /etc/newsyslog.d/mt76.conf)"
 
 if [ -n "$APP_SRC" ]; then
 	mkdir -p "$(dest /Applications)"
@@ -118,12 +123,17 @@ if [ -n "$APP_SRC" ]; then
 	ditto "$APP_SRC" "$(dest /Applications/MT76.app)"
 	owned "$(dest /Applications/MT76.app)"
 fi
-# The login item starts /Applications/MT76.app, so only when it is there.
-if [ "$app_dir" = /Applications/MT76.app ]; then
+# The agent opens the app at everybody's login, so the app must be root's. One
+# dragged to Applications belongs to a user, and opens at that user's logins
+# only: it sees to that itself (ServiceInstaller.swift).
+agent="$(dest /Library/LaunchAgents/$AGENT.plist)"
+if [ "$(stat -f %u "$(dest /Applications/MT76.app)" 2>/dev/null)" = 0 ] ||
+	[ -n "$DESTDIR$APP_SRC" ]; then
 	mkdir -p "$(dest /Library/LaunchAgents)"
-	install -m 644 "$PAYLOAD/share/mt76/$AGENT.plist" \
-		"$(dest /Library/LaunchAgents/$AGENT.plist)"
-	owned "$(dest /Library/LaunchAgents/$AGENT.plist)"
+	install -m 644 "$PAYLOAD/share/mt76/$AGENT.plist" "$agent"
+	owned "$agent"
+else
+	rm -f "$agent"
 fi
 
 # Starts (or restarts, after an update) the menu bar app for whoever is

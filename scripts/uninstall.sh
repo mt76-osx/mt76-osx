@@ -5,6 +5,7 @@
 #
 #   sudo /usr/local/mt76/share/mt76/uninstall.sh [--purge]
 set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
 PREFIX=/usr/local/mt76
 LABEL=org.mt76osx.mt76d
@@ -33,7 +34,7 @@ if [ -d "$app" ] &&
 	pkill -f "$app/Contents/MacOS/MT76" 2>/dev/null || true
 	rm -rf "$app"
 fi
-rm -rf "$PREFIX" /var/run/mt76
+rm -rf "$PREFIX" /var/run/mt76 /var/run/mt76.status /var/run/mt76-feth
 if [ "$purge" = 1 ]; then
 	rm -rf /usr/local/etc/mt76 /var/log/mt76.log*
 	echo "removed, including saved networks"

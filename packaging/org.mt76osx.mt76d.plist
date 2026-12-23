@@ -8,6 +8,7 @@
 	<key>ProgramArguments</key>
 	<array>
 		<string>/usr/local/mt76/bin/mt76-up</string>
+		<string>--service</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
@@ -17,11 +18,8 @@
 		<key>SuccessfulExit</key>
 		<false/>
 	</dict>
-	<key>ThrottleInterval</key>
-	<integer>10</integer>
-	<key>StandardOutPath</key>
-	<string>/var/log/mt76.log</string>
-	<key>StandardErrorPath</key>
-	<string>/var/log/mt76.log</string>
+	<!-- All network traffic passes through it: no background throttling. -->
+	<key>ProcessType</key>
+	<string>Interactive</string>
 </dict>
 </plist>

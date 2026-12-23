@@ -25,11 +25,7 @@ mkdir -p "$STAGE"
 cp "$DMG" "$STAGE/"
 
 # The update alert shows this version's section of CHANGELOG.md.
-awk -v v="$VERSION" '
-	$0 ~ "^## " { if (found) exit; if ($2 == v) { found = 1; next } }
-	found { print }
-' "$ROOT/CHANGELOG.md" > "$STAGE/mt76-osx-$VERSION.md"
-[ -s "$STAGE/mt76-osx-$VERSION.md" ] || rm -f "$STAGE/mt76-osx-$VERSION.md"
+"$ROOT/scripts/release-notes.sh" "$VERSION" > "$STAGE/mt76-osx-$VERSION.md"
 
 if [ -n "${SPARKLE_PRIVATE_KEY_FILE:-}" ]; then
 	KEY_ARGS=(--ed-key-file "$SPARKLE_PRIVATE_KEY_FILE")
