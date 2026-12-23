@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.3
+
+Security: please update, the driver too (**Update Driver…** in the app's menu).
+
+- Fixes a memory error while joining WPA3 networks. Anyone in radio range could
+  set it off, without knowing the password. It was in hostap's wpa_supplicant,
+  the part that joins networks, and is in all earlier versions of MT76.
+- hostap is now release 2.12.2 instead of a development snapshot, OpenSSL is
+  3.5.10 and Sparkle 2.11.1. The other security fixes in these concern parts
+  that MT76 does not use, as far as we can tell.
+
 ## 0.1.2
 
 - The menu bar app starts again on macOS 27.3, where 0.1.1 can crash every time
