@@ -75,7 +75,9 @@ owned() {
 	[ -z "$DESTDIR" ] && chown -R root:wheel "$@"
 	# Access control lists come along with a copy, and count besides the mode.
 	chmod -R -N "$@"
-	chmod -R go-w "$@"
+	# The app's signature does not cover modes, and as root ditto keeps a
+	# set-user-ID bit: whoever owned the app could have a program run as root.
+	chmod -R u=rwX,go=rX "$@"
 }
 
 if [ -z "$DESTDIR" ]; then

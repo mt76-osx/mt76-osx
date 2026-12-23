@@ -22,6 +22,7 @@ payload="$release/MT76.app/Contents/Resources/driver/payload"
 xattr -w -r com.apple.quarantine "0083;00000000;Safari;" "$stage/unpack"
 # As someone may have left them who wants to change the service later.
 chmod +a "everyone allow write,append" "$payload/bin/mt76-up"
+chmod 4700 "$payload/libexec/mt76cli"
 DESTDIR="$stage/root" "$release/install.sh"
 
 prefix="$stage/root/usr/local/mt76"
@@ -31,6 +32,8 @@ xattr -r "$stage/root" | grep com.apple.quarantine &&
 	fail "installed files are still quarantined"
 # shellcheck disable=SC2010 # only ls shows access control lists
 ls -leR "$prefix" | grep -E '^ [0-9]+: ' && fail "installed files kept an access control list"
+modes="$(find "$stage/root" -mindepth 1 ! -type l ! -perm 755 ! -perm 644)"
+[ -z "$modes" ] || fail "installed files kept their own modes: $modes"
 test -x "$prefix/libexec/mt76wland"
 test -f "$prefix/share/mt76/firmware/mt7662.bin"
 plutil -lint "$daemon" "$agent"
