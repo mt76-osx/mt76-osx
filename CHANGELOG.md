@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.4
+
+Security: please update, the driver too (**Update Driver…** in the app's menu).
+
+- Data still waiting in the adapter when a connection ends is now dropped. The
+  adapter could have sent it without encryption.
+- Rejoining a network soon after a scan has started no longer tries it on the
+  wrong channel, which could take 20 seconds.
+- An access point that sends a goodbye before it answers no longer makes the
+  driver give up and scan again.
+- Scans while connected are faster, and interrupt the connection for less time.
+
 ## 0.1.3
 
 Security: please update, the driver too (**Update Driver…** in the app's menu).
