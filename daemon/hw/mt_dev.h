@@ -134,6 +134,7 @@ void mt_dev_set_rx_ba(mt_dev *d, int tid, bool on);
  */
 int mt_dev_set_key(mt_dev *d, bool pairwise, int key_idx, enum mt_cipher cipher,
 		   const uint8_t *key, size_t key_len, uint64_t tx_pn);
+/* Frames still queued under a pairwise key are dropped, never sent without. */
 void mt_dev_del_key(mt_dev *d, bool pairwise, int key_idx);
 
 /*
@@ -142,7 +143,7 @@ void mt_dev_del_key(mt_dev *d, bool pairwise, int key_idx);
  */
 int mt_dev_tx(mt_dev *d, const uint8_t *frame, size_t len,
 	      const struct mt_tx_params *p);
-/* Waits for queued frames to reach the chip. */
+/* Waits for queued frames to be sent. */
 void mt_dev_tx_flush(mt_dev *d, int timeout_ms);
 /* buf is one bulk IN transfer; it is modified in place. */
 int mt_dev_parse_rx(mt_dev *d, uint8_t *buf, size_t len, struct mt_rx_info *out);

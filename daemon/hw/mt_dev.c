@@ -245,6 +245,13 @@ static void wcid_key_write(struct mt76x02_dev *dev, u8 wcid, bool pairwise,
 	mt76_wr_copy(dev, MT_WCID_IV(wcid), iv_data, sizeof(iv_data));
 }
 
+/* The chip throws away frames for the access point, also those it holds. */
+static void set_tx_drop(struct mt76x02_dev *dev, bool drop)
+{
+	mt76_rmw(dev, MT_WCID_DROP(MT_WCID_AP), MT_WCID_DROP_MASK(MT_WCID_AP),
+		 drop ? MT_WCID_DROP_MASK(MT_WCID_AP) : 0);
+}
+
 int mt_dev_set_key(mt_dev *d, bool pairwise, int key_idx, enum mt_cipher cipher,
 		   const uint8_t *key, size_t key_len, uint64_t tx_pn)
 {
@@ -265,6 +272,7 @@ int mt_dev_set_key(mt_dev *d, bool pairwise, int key_idx, enum mt_cipher cipher,
 			       hw_cipher(cipher), key_data, tx_pn);
 		d->tx_hw_key_idx = key_idx;
 		d->pair_cipher = cipher;
+		set_tx_drop(dev, false);
 	} else {
 		d->group_cipher[key_idx] = cipher;
 		wcid_key_write(dev, GROUP_WCID, false, key_idx,
@@ -288,6 +296,13 @@ void mt_dev_del_key(mt_dev *d, bool pairwise, int key_idx)
 	if (pairwise) {
 		if (d->tx_hw_key_idx != key_idx)
 			return;
+		/*
+		 * Without the key, the chip would send the encrypted frames it
+		 * still holds in the clear, as in CVE-2019-15126. They go
+		 * first, and none follow until there is a new key or station.
+		 */
+		set_tx_drop(dev, true);
+		mt_dev_tx_flush(d, 50);
 		wcid_key_write(dev, MT_WCID_AP, true, 0, MT76X02_CIPHER_NONE,
 			       zero, 0);
 		d->tx_hw_key_idx = 0xff;
@@ -303,13 +318,10 @@ void mt_dev_sta_add(mt_dev *d, const uint8_t addr[6])
 {
 	struct mt76x02_dev *dev = &d->x;
 	u8 mac[6];
-	u32 drop;
 
 	memcpy(mac, addr, 6);
 	mt76x02_mac_wcid_setup(dev, MT_WCID_AP, STA_VIF_IDX, mac);
-	drop = mt76_rr(dev, MT_WCID_DROP(MT_WCID_AP));
-	mt76_wr(dev, MT_WCID_DROP(MT_WCID_AP),
-		drop & ~MT_WCID_DROP_MASK(MT_WCID_AP));
+	set_tx_drop(dev, false);
 	d->tx_hw_key_idx = 0xff;
 }
 
@@ -834,16 +846,25 @@ int mt_dev_tx(mt_dev *d, const uint8_t *frame, size_t len,
 	return n < 0 ? n : 0;
 }
 
+/* The chip's own transmit queues, looked at as in mt76x2u_mac_stop(). */
+static bool chip_tx_queued(struct mt76x02_dev *dev)
+{
+	return mt76_rr(dev, 0x0438) || (mt76_rr(dev, 0x0a30) & 0x000000ff) ||
+	       (mt76_rr(dev, 0x0a34) & 0xff00ff00);
+}
+
 void mt_dev_tx_flush(mt_dev *d, int timeout_ms)
 {
 	struct mt76x02_dev *dev = &d->x;
 
 	for (int i = 0; i < timeout_ms; i++) {
-		if (mt_dev_gone(d) || !mt_usb_tx_inflight(dev->mt76.transport))
+		if (mt_dev_gone(d) ||
+		    (!mt_usb_tx_inflight(dev->mt76.transport) &&
+		     !chip_tx_queued(dev)))
 			break;
 		msleep(1);
 	}
-	/* The chip still has to take them off its own queue. */
+	/* The last one is still on the air. */
 	msleep(2);
 }
 
