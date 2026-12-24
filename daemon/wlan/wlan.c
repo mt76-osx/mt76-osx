@@ -247,6 +247,7 @@ void wlan_apply_bss_params(wlan *w)
 /*
  * The only way to the tuner, so that tuned_freq always names the channel the
  * radio is on. It is 0 before the first change and after a failed one.
+ * scanning leaves out the calibration, which takes over half a second.
  */
 static int tune(wlan *w, int freq, enum mt_width width, int center_freq,
 		bool scanning)
@@ -254,6 +255,8 @@ static int tune(wlan *w, int freq, enum mt_width width, int center_freq,
 	int ret = mt_dev_set_channel(w->dev, freq, width, center_freq,
 				     scanning);
 
+	/* Frames from the last channel may still wait to be handled. */
+	w->tuned_epoch = w->cb.new_rx_epoch(w->ctx);
 	if (ret) {
 		w->tuned_freq = 0;
 		w->tune_failures++;
@@ -270,9 +273,9 @@ bool wlan_radio_failed(const wlan *w)
 	return w->tune_failures >= TUNE_FAILURES_MAX;
 }
 
-static int radio_home(wlan *w)
+static int radio_home(wlan *w, bool scanning)
 {
-	return tune(w, w->freq, w->width, w->center_freq, false);
+	return tune(w, w->freq, w->width, w->center_freq, scanning);
 }
 
 bool wlan_off_channel(const wlan *w)
@@ -291,9 +294,9 @@ static void scan_go_home(wlan *w)
 {
 	w->scan.off_channel = false;
 	w->scan.since_home = 0;
-	if (!radio_home(w) && w->state == WLAN_ASSOCIATED)
+	if (!radio_home(w, true) && w->state == WLAN_ASSOCIATED)
 		wlan_tx_nullfunc(w, false);
-	/* Only now: coming back takes much longer than the visit. */
+	/* Only now: coming back takes about as long as the visit. */
 	w->scan.deadline = wlan_now(w) + SCAN_HOME_MS;
 }
 
@@ -352,10 +355,11 @@ int wlan_deauthenticate(wlan *w, const uint8_t *bssid, uint16_t reason)
 {
 	if (w->state == WLAN_IDLE || (bssid && !addr_equal(bssid, w->bssid)))
 		return 0;
-	wlan_scan_abort(w);
 	wlan_tx_deauth(w, reason);
 	mt_dev_tx_flush(w->dev, 50);
 	wlan_teardown(w);
+	/* Last, or it would calibrate for the channel we are leaving. */
+	wlan_scan_abort(w);
 	return 0;
 }
 
@@ -368,7 +372,7 @@ static void scan_finish(wlan *w, bool aborted)
 	w->scan.active = false;
 	if (!mt_dev_gone(w->dev)) {
 		mt_dev_scan_done(w->dev);
-		if (w->state != WLAN_IDLE && !radio_home(w) &&
+		if (w->state != WLAN_IDLE && !radio_home(w, false) &&
 		    w->scan.off_channel && w->state == WLAN_ASSOCIATED)
 			wlan_tx_nullfunc(w, false);
 	}
@@ -520,19 +524,18 @@ int wlan_authenticate(wlan *w, const struct wlan_auth_request *req)
 	if (WLAN_HDR_LEN + 2 + extra + req->ies_len > sizeof(w->pending))
 		return -EMSGSIZE;
 
-	wlan_scan_abort(w);
-
 	/* An SAE exchange keeps its station entry between frames. */
 	same = w->state != WLAN_IDLE && addr_equal(w->bssid, req->bssid) &&
 	       w->freq == req->freq && w->state < WLAN_ASSOCIATED;
+	if (!same && w->state != WLAN_IDLE)
+		wlan_teardown(w);
+	wlan_scan_abort(w);
 	if (!same) {
-		if (w->state != WLAN_IDLE)
-			wlan_teardown(w);
 		w->freq = req->freq;
 		w->width = MT_WIDTH_20;
 		w->center_freq = req->freq;
 		memcpy(w->bssid, req->bssid, 6);
-		if (radio_home(w))
+		if (radio_home(w, false))
 			return -EIO;
 		mt_dev_set_bssid(w->dev, w->bssid);
 		mt_dev_sta_add(w->dev, w->bssid);
@@ -724,7 +727,7 @@ void wlan_handle_assoc_resp(wlan *w, const uint8_t *frame, size_t len)
 	wlan_parse_ap_ies(&ap, r.resp_ies, r.resp_ies_len);
 	w->ap = ap;
 	choose_width(w);
-	radio_home(w);
+	radio_home(w, false);
 	wlan_apply_bss_params(w);
 	wlan_apply_edca(w);
 	start_rate_control(w);
@@ -1028,7 +1031,7 @@ uint64_t wlan_poll(wlan *w)
 	/* Try again if the radio did not make it back to the access point. */
 	if (w->state != WLAN_IDLE && !wlan_off_channel(w) &&
 	    w->tuned_freq != w->freq)
-		radio_home(w);
+		radio_home(w, false);
 
 	if (w->state == WLAN_ASSOCIATED) {
 		for (int tid = 0; tid < NUM_TIDS; tid++)

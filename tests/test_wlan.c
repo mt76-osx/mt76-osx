@@ -170,7 +170,7 @@ static size_t ap_ies(uint8_t *f, size_t n)
 	return ie(f, n, 221, wmm, sizeof(wmm));
 }
 
-static void send_beacon(uint8_t fc0, const uint8_t *da)
+static void send_beacon_epoch(uint8_t fc0, const uint8_t *da, uint32_t when)
 {
 	uint8_t f[256];
 	size_t n = mgmt(f, fc0, da);
@@ -180,7 +180,12 @@ static void send_beacon(uint8_t fc0, const uint8_t *da)
 	put_le16_(f + n + 10, CAPAB_ESS | CAPAB_PRIVACY);
 	n += 12;
 	n = ap_ies(f, n);
-	air_rx(f, n, NULL);
+	air_rx_epoch(f, n, NULL, when);
+}
+
+static void send_beacon(uint8_t fc0, const uint8_t *da)
+{
+	send_beacon_epoch(fc0, da, epoch);
 }
 
 /* The next transmitted frame with this frame control byte. */
@@ -1001,20 +1006,24 @@ static void test_tx_during_scan(void)
 }
 
 /*
- * Going back to the access point's channel takes the real adapter over half a
- * second. The visit has to begin after that, or it is over before it starts.
+ * Calibrating the real adapter for a channel takes over half a second. During
+ * a scan that would be most of the time, so it waits until the end. A visit
+ * has to begin after the channel change, or it is over before it starts.
  */
 static void test_home_visits(void)
 {
 	struct wlan_scan_request req = { .n_ssids = 1 };
 	int visits = 0, scans = ev.scan_done;
 	bool away = false;
-	uint64_t since = 0;
+	uint64_t since = 0, started;
 
 	REQUIRE(connect_station(false));
 	install_keys(false);
 	dev.clock = &now;
 	dev.tune_ms = 570;
+	dev.scan_tune_ms = 50;
+	dev.calibrated = 0;
+	started = now;
 	CHECK(!wlan_scan(w, &req));
 	for (int i = 0; i < 6000 && ev.scan_done == scans; i++) {
 		run(5);
@@ -1028,7 +1037,10 @@ static void test_home_visits(void)
 		away = wlan_tx_held(w);
 	}
 	CHECK(visits > 3 && ev.scan_done == scans + 1);
+	CHECK(dev.calibrated == 1 && now - started < 3000);
+	CHECK(dev.freq == 5180 && dev.width == MT_WIDTH_80);
 	dev.clock = NULL;
+	dev.scan_tune_ms = 0;
 	wlan_deauthenticate(w, AP, REASON_LEAVING);
 	drain_tx();
 }
@@ -1073,13 +1085,21 @@ static void test_tune_failures(void)
 	drain_tx();
 }
 
+static const struct wlan_bss *listed(const uint8_t *bssid)
+{
+	for (size_t i = 0; i < wlan_bss_count(w); i++)
+		if (addr_equal(wlan_bss_get(w, i)->bssid, bssid))
+			return wlan_bss_get(w, i);
+	return NULL;
+}
+
 /* Beacons are filed under the channel the radio is really on. */
 static void test_tuned_channel(void)
 {
 	static const int only[] = { 5745, 0 };
 	static const uint8_t other[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01 };
 	struct wlan_scan_request req = { .n_ssids = 1, .freqs = only };
-	const struct wlan_bss *b = NULL;
+	const struct wlan_bss *b;
 	uint8_t f[128], htop[22] = { 149 }, bad[1] = { 255 };
 	size_t n;
 
@@ -1094,9 +1114,7 @@ static void test_tuned_channel(void)
 	memset(f + n, 0, 12);
 	n = ie(f, n + 12, EID_SSID, "other", 5);
 	air_rx(f, ie(f, n, EID_HT_OPERATION, htop, sizeof(htop)), NULL);
-	for (size_t i = 0; i < wlan_bss_count(w); i++)
-		if (addr_equal(wlan_bss_get(w, i)->bssid, other))
-			b = wlan_bss_get(w, i);
+	b = listed(other);
 	REQUIRE(b);
 	CHECK(b->freq == 5745 && b->beacon_rx_freq == 5745 &&
 	      b->beacon_channel == 149);
@@ -1104,6 +1122,90 @@ static void test_tuned_channel(void)
 	/* A channel nobody has, in an element that is too short. */
 	air_rx(f, ie(f, n, EID_HT_OPERATION, bad, 1), NULL);
 	CHECK(b->freq == 5745 && b->beacon_channel == 0);
+	drain_tx();
+}
+
+/*
+ * A beacon from before a channel change is handled after it. Filed under the
+ * new channel, the network would be joined where it is not.
+ */
+static void test_beacon_from_last_channel(void)
+{
+	struct wlan_scan_request req = { .n_ssids = 1 };
+	const struct wlan_bss *b;
+	uint32_t old;
+
+	REQUIRE(connect_station(false));
+	install_keys(false);
+	send_beacon(FC0_BEACON, BCAST);
+	old = epoch;
+	CHECK(!wlan_scan(w, &req));
+	run(20);
+	REQUIRE(dev.freq == 2412 && epoch > old);
+	send_beacon_epoch(FC0_BEACON, BCAST, old);
+	b = listed(AP);
+	CHECK(b && b->freq == 5180);
+
+	/* The supplicant hangs up: its next choice is made from that list. */
+	wlan_deauthenticate(w, AP, REASON_LEAVING);
+	b = listed(AP);
+	CHECK(ev.scan_aborted && b && b->freq == 5180);
+	CHECK(connect_station(false));
+	wlan_deauthenticate(w, AP, REASON_LEAVING);
+	drain_tx();
+}
+
+/* Leaving during a scan says goodbye on the right channel, without delay. */
+static void test_leave_during_scan(void)
+{
+	struct wlan_scan_request req = { .n_ssids = 1 };
+	struct fake_tx *t;
+	uint64_t before;
+
+	REQUIRE(connect_station(false));
+	install_keys(false);
+	dev.clock = &now;
+	dev.tune_ms = 570;
+	CHECK(!wlan_scan(w, &req));
+	run(20);
+	CHECK(dev.freq != 5180);
+	drain_tx();
+	before = now;
+	wlan_deauthenticate(w, AP, REASON_LEAVING);
+	t = expect_tx(FC0_DEAUTH);
+	CHECK(t && t->freq == 5180);
+	CHECK(now - before < 100);
+	CHECK(ev.scan_aborted && wlan_get_state(w) == WLAN_IDLE);
+	dev.clock = NULL;
+	drain_tx();
+}
+
+/*
+ * Access points send this to a station they remember from before, and answer
+ * the authentication all the same.
+ */
+static void test_deauth_while_joining(void)
+{
+	struct wlan_auth_request a = { .freq = 5180, .ssid = "testnet",
+				       .ssid_len = 7 };
+	uint8_t f[32];
+	size_t n;
+	int gone = ev.disconnected, answers = ev.auth;
+
+	memcpy(a.bssid, AP, 6);
+	CHECK(!wlan_authenticate(w, &a));
+	n = mgmt(f, FC0_DEAUTH, dev.mac);
+	put_le16_(f + n, 7);
+	air_rx(f, n + 2, NULL);
+	CHECK(wlan_get_state(w) == WLAN_AUTHENTICATING);
+	ap_auth(AUTH_ALG_OPEN, 2, 0);
+	CHECK(ev.auth == answers + 1);
+	n = mgmt(f, FC0_DEAUTH, dev.mac);
+	put_le16_(f + n, 7);
+	air_rx(f, n + 2, NULL);
+	CHECK(wlan_get_state(w) == WLAN_AUTHENTICATED);
+	CHECK(ev.disconnected == gone);
+	wlan_deauthenticate(w, AP, REASON_LEAVING);
 	drain_tx();
 }
 
@@ -1225,6 +1327,9 @@ int main(void)
 	test_home_visits();
 	test_tune_failures();
 	test_tuned_channel();
+	test_beacon_from_last_channel();
+	test_leave_during_scan();
+	test_deauth_while_joining();
 	test_no_vht();
 	test_fuzz();
 

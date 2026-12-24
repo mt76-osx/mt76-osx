@@ -50,8 +50,9 @@ int mt_dev_set_channel(mt_dev *d, int freq, enum mt_width width, int center,
 		       bool scanning)
 {
 	/* While scanning, the calibration that takes so long is left out. */
-	if (d->clock && !scanning)
-		*d->clock += d->tune_ms;
+	if (d->clock)
+		*d->clock += scanning ? d->scan_tune_ms : d->tune_ms;
+	d->calibrated += !scanning;
 	if (d->fail_tunes) {
 		d->fail_tunes--;
 		return -ETIMEDOUT;

@@ -29,7 +29,8 @@ struct mt_dev {
 	int freq, center, width;
 	int fail_tunes;		/* how many channel changes are to fail */
 	uint64_t *clock;	/* if set, a full channel change takes tune_ms */
-	int tune_ms;
+	int tune_ms, scan_tune_ms;
+	int calibrated;		/* full channel changes */
 	bool no_vht;
 	bool sta;
 	bool rx_ba[16];

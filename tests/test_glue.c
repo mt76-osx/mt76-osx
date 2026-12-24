@@ -124,7 +124,7 @@ static void beacon(wlan *w, int n)
 	f[10] = f[16] = 2;
 	f[15] = f[21] = n;
 	memcpy(f + 36, "\x00\x03" "a\tb" "\x03\x01\x06", 8);
-	wlan_rx(w, (uint8_t *)&b, sizeof(b.h) + 44, 0);
+	wlan_rx(w, (uint8_t *)&b, sizeof(b.h) + 44, cb_epoch(NULL));
 }
 
 static void test_survey(void)

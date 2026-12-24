@@ -397,6 +397,18 @@ static void handle_disconnect(wlan *w, const uint8_t *f, size_t len,
 	if (len >= WLAN_HDR_LEN + 2)
 		reason = get_le16(f + WLAN_HDR_LEN);
 
+	/*
+	 * Nothing to disconnect yet. Access points send this to a station that
+	 * they remember from before, and then answer its authentication anyway.
+	 * If they mean it, that is refused or times out.
+	 */
+	if (w->state < WLAN_ASSOCIATING) {
+		wlan_log(w, "ignoring %s before the association, reason %u",
+			 disassoc ? "disassociation" : "deauthentication",
+			 reason);
+		return;
+	}
+
 	if (wlan_mfp_active(w)) {
 		bool ok = secure;
 
@@ -446,7 +458,8 @@ static void rx_mgmt(wlan *w, struct mt_rx_info *rx, uint32_t epoch)
 	if (subtype == FC0_BEACON || subtype == FC0_PROBE_RESP) {
 		if (subtype == FC0_PROBE_RESP && addr_equal(f + 4, w->mac))
 			w->stats.rx_probe_responses++;
-		if (w->tuned_freq)
+		/* One from before a channel change belongs to another channel. */
+		if (w->tuned_freq && epoch >= w->tuned_epoch)
 			bss_update(&w->bss, f, len, w->tuned_freq, rx->signal,
 				   wlan_now(w));
 		if (w->state != WLAN_IDLE && !wlan_off_channel(w) &&

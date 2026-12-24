@@ -54,6 +54,7 @@ struct wlan {
 	uint8_t mac[6];
 	bool has_vht;
 	int tuned_freq;		/* where the radio is, 0 if unknown */
+	uint32_t tuned_epoch;	/* the first one heard there */
 	int tune_failures;	/* in a row */
 	struct bss_table bss;
 
