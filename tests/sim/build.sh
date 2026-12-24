@@ -21,6 +21,8 @@ fi
 COMMIT="$(git -C "$SIM/hostap" rev-parse HEAD)"
 git -C "$SRC" cat-file -e "$COMMIT^{commit}" 2>/dev/null ||
 	git -C "$SRC" fetch --quiet origin HEAD
+# As in scripts/build-wpa.sh.
+[ "$(git -C "$SRC" rev-parse HEAD)" = "$COMMIT" ] || rm -rf "$SRC/build"
 git -C "$SRC" checkout --quiet --force "$COMMIT"
 
 cp "$ROOT/tests/sim/driver_sim.c" "$SRC/src/drivers/"

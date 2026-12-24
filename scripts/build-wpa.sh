@@ -44,6 +44,9 @@ else
 	fi
 	git -C "$SRC" cat-file -e "$HOSTAP_COMMIT^{commit}" 2>/dev/null ||
 		git -C "$SRC" fetch --quiet --tags "$HOSTAP_REPO"	# releases are not on main
+	# Objects of another version depend on headers that may be gone.
+	[ "$(git -C "$SRC" rev-parse HEAD)" = "$HOSTAP_COMMIT" ] ||
+		rm -rf "$SRC/build"
 	git -C "$SRC" checkout --quiet --force "$HOSTAP_COMMIT"
 fi
 
