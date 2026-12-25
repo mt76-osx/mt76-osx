@@ -275,7 +275,11 @@ bool wlan_radio_failed(const wlan *w)
 
 static int radio_home(wlan *w, bool scanning)
 {
-	return tune(w, w->freq, w->width, w->center_freq, scanning);
+	int ret = tune(w, w->freq, w->width, w->center_freq, scanning);
+
+	if (!ret)
+		mt_dev_set_gain(w->dev, w->signal);
+	return ret;
 }
 
 bool wlan_off_channel(const wlan *w)
@@ -535,11 +539,11 @@ int wlan_authenticate(wlan *w, const struct wlan_auth_request *req)
 		w->width = MT_WIDTH_20;
 		w->center_freq = req->freq;
 		memcpy(w->bssid, req->bssid, 6);
+		w->signal = -60;
 		if (radio_home(w, false))
 			return -EIO;
 		mt_dev_set_bssid(w->dev, w->bssid);
 		mt_dev_sta_add(w->dev, w->bssid);
-		w->signal = -60;
 		w->last_mgmt_seqctl = 0;
 	}
 	memcpy(w->ssid, req->ssid, req->ssid_len);

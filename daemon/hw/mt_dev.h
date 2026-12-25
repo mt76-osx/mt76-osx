@@ -113,6 +113,12 @@ int mt_dev_start(mt_dev *d);
 /* center_freq1 is the centre of the whole 20/40/80 MHz block. */
 int mt_dev_set_channel(mt_dev *d, int freq, enum mt_width width,
 		       int center_freq1, bool scanning);
+/*
+ * Sets the receiver up for an access point of this strength. To call after
+ * each change to its channel: on a wide one, the chip otherwise takes the air
+ * for busy and holds nearly every frame back.
+ */
+void mt_dev_set_gain(mt_dev *d, int avg_rssi);
 void mt_dev_scan_done(mt_dev *d);
 /* Temperature compensation and gain tracking; call once a second. */
 void mt_dev_calibrate(mt_dev *d, int avg_rssi);

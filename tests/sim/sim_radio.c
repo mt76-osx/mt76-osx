@@ -162,6 +162,7 @@ int mt_dev_set_channel(mt_dev *d, int freq, enum mt_width width, int center,
 	return 0;
 }
 
+void mt_dev_set_gain(mt_dev *d, int rssi) {}
 void mt_dev_scan_done(mt_dev *d) {}
 void mt_dev_calibrate(mt_dev *d, int rssi) {}
 void mt_dev_mac_check(mt_dev *d) {}

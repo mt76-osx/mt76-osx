@@ -309,6 +309,7 @@ int main(int argc, char **argv)
 			printf("  %-22s tuning failed\n", s->name);
 			continue;
 		}
+		mt_dev_set_gain(dev, -60);
 		usleep(30000);
 		before = atomic_load(&st.responses);
 		t = burst(frame, len, &p, 0xff, count);

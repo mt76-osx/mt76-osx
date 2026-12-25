@@ -6,11 +6,16 @@ Security: please update, the driver too (**Update Driver…** in the app's menu)
 
 - Data still waiting in the adapter when a connection ends is now dropped. The
   adapter could have sent it without encryption.
+- After a channel change the adapter could hold back what it had to send, or
+  hear nothing at all. Rejoining a network around a scan could then take 20
+  seconds, and a connection mostly stood still while a scan ran.
+- On 5 GHz networks with a channel only 20 or 40 MHz wide and a strong signal,
+  the adapter could stop hearing anything about a second after joining.
 - Rejoining a network soon after a scan has started no longer tries it on the
-  wrong channel, which could take 20 seconds.
+  wrong channel.
 - An access point that sends a goodbye before it answers no longer makes the
   driver give up and scan again.
-- Scans while connected are faster, and interrupt the connection for less time.
+- Scans while connected take about half as long.
 
 ## 0.1.3
 

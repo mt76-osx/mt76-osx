@@ -10,6 +10,7 @@
  */
 #include "mt76x2u.h"
 #include "mt76x02_dma.h"
+#include "mt76x02_phy.h"
 #include "mt76x02_usb.h"
 
 #include "mt_bus.h"
@@ -23,6 +24,9 @@
 
 #define RX_URBS		32
 #define RX_URB_SIZE	16384
+
+/* How long a channel change waits for queued frames, as in Linux. */
+#define TUNE_FLUSH_MS	200
 
 static const u8 chan_2g[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 };
 static const u8 chan_5g[] = {
@@ -104,11 +108,20 @@ void mt76x02u_init_beacon_config(struct mt76x02_dev *dev)
 /* Only the mt76x2u_ops table in usb_main.c needs the rate table. */
 struct ieee80211_rate mt76x02_rates[12];
 
+/* Only mt76x2_phy_update_channel_gain() asks. */
 int mt76_get_min_avg_rssi(struct mt76_dev *dev, u8 phy_idx)
 {
 	mt_dev *d = to_mt_dev(container_of(dev, struct mt76x02_dev, mt76));
+	const struct cfg80211_chan_def *def = &d->x.mphy.chandef;
 
 	(void)phy_idx;
+	/*
+	 * What it sets up for strong signals leaves the chip deaf on 5 GHz
+	 * unless the channel is 80 MHz wide, so report a weaker one there.
+	 */
+	if (def->chan && def->chan->band == NL80211_BAND_5GHZ &&
+	    def->width != NL80211_CHAN_WIDTH_80)
+		return min(d->avg_rssi, mt76x02_get_rssi_gain_thresh(&d->x));
 	return d->avg_rssi;
 }
 
@@ -747,6 +760,12 @@ int mt_dev_set_channel(mt_dev *d, int freq, enum mt_width width,
 	else
 		clear_bit(MT76_SCANNING, &dev->mphy.state);
 
+	/*
+	 * Like mt76_set_channel(). Calibrating with frames still in the chip
+	 * leaves it deaf until some later channel change.
+	 */
+	mt_dev_tx_flush(d, TUNE_FLUSH_MS);
+
 	/* Half the combined power on each of the two chains, in 0.5 dBm. */
 	dev->txpower_conf = def.chan->max_power * 2 - 6;
 
@@ -757,6 +776,16 @@ int mt_dev_set_channel(mt_dev *d, int freq, enum mt_width width,
 	mt76x2_mac_resume(dev);
 
 	return err;
+}
+
+void mt_dev_set_gain(mt_dev *d, int avg_rssi)
+{
+	d->avg_rssi = avg_rssi;
+	if (!d->x.cal.gain_init_done)
+		return;
+	/* The channel change undid the last one, so do not compare with it. */
+	d->x.cal.low_gain = -1;
+	mt76x2_phy_update_channel_gain(&d->x);
 }
 
 void mt_dev_scan_done(mt_dev *d)

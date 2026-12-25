@@ -1017,6 +1017,7 @@ static void test_home_visits(void)
 	bool away = false;
 	uint64_t since = 0, started;
 
+	dev.stuck = 0;
 	REQUIRE(connect_station(false));
 	install_keys(false);
 	dev.clock = &now;
@@ -1039,6 +1040,8 @@ static void test_home_visits(void)
 	CHECK(visits > 3 && ev.scan_done == scans + 1);
 	CHECK(dev.calibrated == 1 && now - started < 3000);
 	CHECK(dev.freq == 5180 && dev.width == MT_WIDTH_80);
+	/* Frames sent before the gain is set stay in the chip. */
+	CHECK(!dev.stuck);
 	dev.clock = NULL;
 	dev.scan_tune_ms = 0;
 	wlan_deauthenticate(w, AP, REASON_LEAVING);

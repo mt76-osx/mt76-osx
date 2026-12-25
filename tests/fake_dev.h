@@ -31,6 +31,8 @@ struct mt_dev {
 	uint64_t *clock;	/* if set, a full channel change takes tune_ms */
 	int tune_ms, scan_tune_ms;
 	int calibrated;		/* full channel changes */
+	bool gain_set;		/* since the last channel change */
+	int stuck;		/* frames the real chip would not send */
 	bool no_vht;
 	bool sta;
 	bool rx_ba[16];

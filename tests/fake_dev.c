@@ -60,8 +60,11 @@ int mt_dev_set_channel(mt_dev *d, int freq, enum mt_width width, int center,
 	d->freq = freq;
 	d->width = width;
 	d->center = center;
+	d->gain_set = false;
 	return 0;
 }
+
+void mt_dev_set_gain(mt_dev *d, int rssi) { d->gain_set = true; }
 
 void mt_dev_scan_done(mt_dev *d) {}
 void mt_dev_calibrate(mt_dev *d, int rssi) { d->calibrations++; }
@@ -115,6 +118,9 @@ int mt_dev_tx(mt_dev *d, const uint8_t *frame, size_t len,
 		return -EINVAL;
 	if (p->hw_encrypt && !d->pair_key)
 		return -EACCES;
+	/* As measured: at 80 MHz, the chip holds frames until then. */
+	if (d->width == MT_WIDTH_80 && !d->gain_set)
+		d->stuck++;
 	memcpy(t->frame, frame, len);
 	t->len = len;
 	t->p = *p;
